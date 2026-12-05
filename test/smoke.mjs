@@ -70,11 +70,11 @@ await check('导出 name / inject / apply', () => {
   assert.deepEqual(host.inject, ['tools', 'webServer']);
   assert.equal(typeof host.apply, 'function');
 });
-await check('apply() 注册 10 条路由', () => {
+await check('apply() 注册 11 条路由', () => {
   host.apply(fakeCtx, { dataDir });
-  assert.equal(routes.length, 10, `实际 ${routes.length}`);
+  assert.equal(routes.length, 11, `实际 ${routes.length}`);
   const paths = routes.map((r) => r.path);
-  for (const wanted of ['/health', '/bots', '/groups', '/group/create', '/state', '/dispatch', '/cancel']) {
+  for (const wanted of ['/health', '/bots', '/groups', '/group/create', '/group/card', '/state', '/dispatch', '/cancel']) {
     assert.ok(paths.some((p) => p.endsWith(wanted)), `缺 ${wanted}`);
   }
 });
@@ -687,15 +687,109 @@ await check('管理 Bot 的嵌套派发能被拆出来（下游正文才会回�
 
 // 群总线：Bot 跑起来只拿得到「注册进工具表」的工具，所以这两个工具必须真的注册进去，
 // 否则主编读不到下游的正文、码字也没法把稿子贴进群，流水线照样断。
-await check('群总线工具 group_post / group_read 已注册（注册即对模型可见）', () => {
+await check('群总线工具 group_post / group_read / group_note 已注册（注册即对模型可见）', () => {
   const names = toolDefs.map((definition) => definition.name);
-  assert.deepEqual(names, ['group_post', 'group_read']);
+  assert.deepEqual(names, ['group_post', 'group_read', 'group_note']);
   for (const definition of toolDefs) {
     assert.equal(typeof definition.description, 'string');
     assert.equal(typeof definition.execute, 'function', `${definition.name} 没有 execute`);
     assert.equal(typeof definition.output?.render, 'function', `${definition.name} 没有 output.render`);
     assert.equal(definition.parameters?.type, 'object');
   }
+});
+
+await check('进度卡：group_note 写卡、卡被拼进任务提示、原始历史被压到 3 条', async () => {
+  const created = (await callRoute('/group/create', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/create',
+    body: { name: '进度卡测试群', memberIds },
+  })).json();
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const cardGroupId = created.value.id;
+
+  // 先塞 6 条消息，证明「有卡时只带最近 3 条」
+  for (let i = 1; i <= 6; i += 1) {
+    await host.postToGroup({ groupId: cardGroupId, botId: memberIds[0], text: `第 ${i} 条旧消息` });
+  }
+
+  // 卡是空的时：没有任何卡片段落
+  const before = await host.renderCard({});
+  assert.equal(before, '');
+
+  // 写两段卡（一段替换、一段追加）
+  const wrote = await host.updateCard({
+    groupId: cardGroupId,
+    botId: memberIds[0],
+    section: 'setting',
+    text: '主角沈渊，邪神血脉，不能被人知道。',
+  });
+  assert.match(wrote, /已更新群/);
+  await host.updateCard({
+    groupId: cardGroupId,
+    botId: memberIds[0],
+    section: 'chapters',
+    text: '第 1 章 雨夜 3200 字',
+  });
+  await host.updateCard({
+    groupId: cardGroupId,
+    botId: memberIds[0],
+    section: 'chapters',
+    text: '第 2 章 神音 3400 字',
+    append: true,
+  });
+
+  const state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${cardGroupId}` })).json().value;
+  assert.match(state.group.card.setting, /邪神血脉/);
+  assert.match(state.group.card.chapters, /第 1 章[\s\S]*第 2 章/, 'append 应该追加而不是覆盖');
+  assert.ok(state.group.card.updatedAt, '卡要有更新时间');
+
+  const rendered = host.renderCard(state.group.card);
+  assert.match(rendered, /【群进度卡】/);
+  assert.match(rendered, /【设定要点】/);
+  assert.match(rendered, /【已完成章节】/);
+
+  // 任务提示里要有卡、而且只带最近 3 条原始消息
+  const beforeCalls = toolCalls.length;
+  const prompt = (await callRoute('/dispatch', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/dispatch',
+    body: { groupId: cardGroupId, text: '写第三章', dryRun: true, targetIds: [memberIds[0]] },
+  })).json();
+  assert.equal(prompt.ok, true, JSON.stringify(prompt));
+  // 派发是后台跑的：轮询到这一棒不再是 running/queued
+  let cardState = null;
+  for (let i = 0; i < 60; i += 1) {
+    cardState = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${cardGroupId}` })).json().value;
+    if (!cardState.tasks.some((t) => t.status === 'running' || t.status === 'queued')) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const built = String(toolCalls.slice(beforeCalls).find((c) => c.name === 'bot_run')?.args?.task ?? '');
+  assert.ok(built, '没有抓到这次派发给 bot_run 的任务文本');
+  assert.match(built, /【群进度卡】/, '任务提示里没有进度卡');
+  assert.match(built, /邪神血脉/);
+  assert.match(built, /最近的群聊记录（卡里没有的细节才看这里）/, '有卡时历史标题要换');
+  assert.match(built, /第 6 条旧消息/);
+  assert.doesNotMatch(built, /第 2 条旧消息/, '有卡时不应该再把 8 条历史全带上');
+  assert.match(built, /group_note/);
+
+  // 人也能改：/group/card 路由直接覆盖
+  const saved = (await callRoute('/group/card', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/card',
+    body: { groupId: cardGroupId, card: { toFix: '第三章开头太慢' } },
+  })).json();
+  assert.equal(saved.ok, true, JSON.stringify(saved));
+  assert.equal(saved.value.card.toFix, '第三章开头太慢');
+  assert.match(saved.value.card.setting, /邪神血脉/, '没传的段不能被清掉');
+
+  // 收尾：删掉这个测试群，别让后面的「按 botId 反查群」撞上 GROUP_AMBIGUOUS
+  await host.waitIdle?.();
+  const removed = (await callRoute('/group/delete', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/delete',
+    body: { groupId: cardGroupId },
+  })).json();
+  assert.equal(removed.ok, true, JSON.stringify(removed));
 });
 
 await check('group_post 把正文写进群、group_read 读得回来（参数也校验）', async () => {
