@@ -143,7 +143,7 @@ async function loadGroup(groupId) {
   const group = normalizeGroup(data);
   let dirty = false;
   for (const task of group.tasks) {
-    if (task.status === 'running' && task.bootId && task.bootId !== BOOT_ID) {
+    if ((task.status === 'running' || task.status === 'queued') && task.bootId && task.bootId !== BOOT_ID) {
       task.status = 'failed';
       task.error = task.error ?? '宿主重启，运行中断';
       task.endedAt = task.endedAt ?? nowIso();
@@ -183,6 +183,9 @@ function normalizeMessage(raw) {
     ...(typeof raw.botName === 'string' ? { botName: raw.botName } : {}),
     ...(typeof raw.taskId === 'string' ? { taskId: raw.taskId } : {}),
     ...(typeof raw.report === 'string' ? { report: raw.report } : {}),
+    // via = 这条是「谁派下来的」（主编派给码字那种嵌套派发），面板上要标出来
+    ...(typeof raw.via === 'string' ? { via: raw.via } : {}),
+    ...(typeof raw.runId === 'string' ? { runId: raw.runId } : {}),
     ...(raw.pending === true ? { pending: true } : {}),
   };
 }
@@ -194,12 +197,15 @@ function normalizeTask(raw) {
     botName: str(raw.botName),
     prompt: str(raw.prompt),
     dryRun: raw.dryRun !== false,
-    status: raw.status === 'done' || raw.status === 'failed' ? raw.status : 'running',
+    // queued = 流水线里还没轮到的棒；skipped = 前面某一棒失败后被放弃的
+    status: ['queued', 'skipped', 'done', 'failed'].includes(raw.status) ? raw.status : 'running',
     at: str(raw.at, nowIso()),
     ...(typeof raw.endedAt === 'string' ? { endedAt: raw.endedAt } : {}),
     ...(typeof raw.report === 'string' ? { report: raw.report } : {}),
     ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
     ...(typeof raw.bootId === 'string' ? { bootId: raw.bootId } : {}),
+    ...(typeof raw.via === 'string' ? { via: raw.via } : {}),
+    ...(typeof raw.runId === 'string' ? { runId: raw.runId } : {}),
   };
 }
 
@@ -312,13 +318,12 @@ function extractRunId(report) {
  * 正文在 ~/.dsh/bot/runs/<年>/<月>/<runId>.json 的 steps[].result.output 里。
  * 群里当然要看到回答，所以这里补一手；捞不到就退回收报告全文。
  */
-async function readRunReply(report) {
-  const runId = extractRunId(report);
+async function findRunFile(runId) {
   if (!runId) return '';
   const root = path.join(BOT_HOME, 'runs');
   const fileName = `${runId}.json`;
 
-  const findFile = async (dir, depth) => {
+  const walk = async (dir, depth) => {
     if (depth > 3) return '';
     let entries = [];
     try {
@@ -331,24 +336,107 @@ async function readRunReply(report) {
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const found = await findFile(path.join(dir, entry.name), depth + 1);
+      const found = await walk(path.join(dir, entry.name), depth + 1);
       if (found) return found;
     }
     return '';
   };
 
-  const file = await findFile(root, 0);
-  if (!file) return '';
+  return walk(root, 0);
+}
+
+/** 读一条运行记录；读不到返回 null。 */
+async function loadRun(runId) {
+  const file = await findRunFile(runId);
+  if (!file) return null;
   try {
-    const run = JSON.parse(await fs.readFile(file, 'utf8'));
-    const outputs = (Array.isArray(run?.steps) ? run.steps : [])
-      .filter((step) => step?.kind === 'llm' && typeof step?.result?.output === 'string')
-      .map((step) => step.result.output.trim())
-      .filter(Boolean);
-    return outputs.length ? outputs[outputs.length - 1] : '';
+    return JSON.parse(await fs.readFile(file, 'utf8'));
   } catch {
-    return '';
+    return null;
   }
+}
+
+/** 运行记录里最后一条 llm 输出就是这条 run 的回答正文。 */
+function lastLlmOutput(run) {
+  const outputs = (Array.isArray(run?.steps) ? run.steps : [])
+    .filter((step) => step?.kind === 'llm' && typeof step?.result?.output === 'string')
+    .map((step) => step.result.output.trim())
+    .filter(Boolean);
+  return outputs.length ? outputs[outputs.length - 1] : '';
+}
+
+async function readRunReply(report) {
+  const run = await loadRun(extractRunId(report));
+  return run ? lastLlmOutput(run) : '';
+}
+
+/** 从运行记录的花费里拿个数（不同版本字段名不一样，能拿就拿）。 */
+function runCost(run) {
+  const usage = run?.usage;
+  const value = usage?.costCny ?? usage?.cost ?? usage?.totalCostCny;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * 纯函数：从一条运行记录里抠出「它派给下游的 bot_run 调用」。
+ *
+ * 只负责认调用，不去读下游 run（读文件的事交给 readNestedDispatches），
+ * 这样测试可以直接喂一个假的 run 对象进来。
+ */
+function nestedCallsFromRun(run) {
+  if (!run || !Array.isArray(run.steps)) return [];
+  const calls = [];
+  for (const step of run.steps) {
+    if (step?.kind !== 'tool' || step?.name !== 'bot_run') continue;
+    let args = step.args;
+    if (typeof args === 'string') {
+      try {
+        args = JSON.parse(args);
+      } catch {
+        args = {};
+      }
+    }
+    const botId = typeof args?.botId === 'string' ? args.botId : '';
+    const runId = extractRunId(step?.result);
+    if (!botId || !runId) continue;
+    if (calls.some((item) => item.runId === runId)) continue;
+    calls.push({
+      runId,
+      botId,
+      task: clampText(typeof args?.task === 'string' ? args.task : '', 400),
+      dryRun: args?.dryRun === true,
+    });
+  }
+  return calls;
+}
+
+/**
+ * 把「某个 Bot 在自己那一轮里又派给了谁」找出来。
+ *
+ * 主编这类管理型 Bot 会在自己的 run 里调 bot_run 派活给下游（大纲/码字/编辑…），
+ * 这些下游 run 的正文读者在群里根本看不到（主编的 bot_run 只回运行状态）。
+ * 这里顺着主编 run 的 tool 步骤把下游 run 一个个捞出来，交给调用方补成群消息。
+ */
+async function readNestedDispatches(runId) {
+  if (!runId) return [];
+  const run = await loadRun(runId);
+  if (!run) return [];
+
+  const found = [];
+  for (const call of nestedCallsFromRun(run)) {
+    const nested = await loadRun(call.runId);
+    const text = nested ? lastLlmOutput(nested) : '';
+    const cost = runCost(nested);
+    found.push({
+      ...call,
+      status: nested?.status === 'success' ? 'done' : 'failed',
+      at: nested?.startedAt || '',
+      endedAt: nested?.endedAt || '',
+      text,
+      report: `run ${call.runId} · ${nested?.status ?? 'unknown'}${cost !== null ? ` · ¥${cost.toFixed(4)}` : ''}`,
+    });
+  }
+  return found;
 }
 
 /**
@@ -426,24 +514,42 @@ function renderContext(group, members) {
 }
 
 /** 把一条群消息 + 群上下文拼成该 Bot 的任务描述。 */
-function buildTaskPrompt({ group, members, bot, text, dryRun, targetNames }) {
+function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames, stage }) {
   const roster = members.map((m) => `· ${m.name}${m.missing ? '（已不存在）' : m.role ? ` — ${m.role}` : ''}`).join('\n');
   const history = renderContext(group, members);
+  const selfId = str(botId) || str(bot?.id);
   return [
     `你正在一个聊天群里工作。`,
-    `群名：${group.name}`,
+    `群名：${group.name}（群 id：${group.id}；你的 bot id：${selfId || '（未知）'}）`,
     `群成员：`,
     roster,
     Array.isArray(targetNames) && targetNames.length > 1 ? `这次用户一起点名了：${targetNames.join('、')}（各做各的，不用替别人干）` : '',
     ``,
     history ? `最近的群聊记录（从旧到新）：\n${history}` : `（群里还没有别的消息）`,
     ``,
+    `【群总线】群里有专门的两个工具，成果一定要走它们，否则别人在群里看不到：`,
+    `- group_post：参数 text 放完整内容（正文/大纲/审稿意见直接贴，最多 2 万字），会自动发进群并署名你；`,
+    `- group_read：想看群里前面谁写了什么就用它（默认最近 20 条）。`,
+    `- 你派活给下游时，能在 task 里把上游正文贴过去就贴过去；贴不下就在 task 里写明「先用 group_read 看群里的最新正文」。`,
+    stage
+      ? [
+          ``,
+          `【流水线】这是第 ${stage.index}/${stage.total} 棒，你是「${stage.name}」。`,
+          stage.upstreamText
+            ? `上一棒「${stage.upstreamName}」的产出（基于它继续干，别推倒重来）：\n"""\n${stage.upstreamText}\n"""`
+            : `你是第一棒：按你在这个群里的职责把这一棒做出来。`,
+          `流水线由插件负责接力 —— 下一棒会自动拿到你的成果，你不需要调用 bot_run 再派一遍活。`,
+        ].join('\n')
+      : '',
+    ``,
     `现在用户点名让你处理下面这条：`,
     `"""`,
     text,
     `"""`,
     ``,
-    `请直接开始做，做完之后用一段简短的话在群里汇报：你做了什么、产出在哪里（给相对路径）、还有什么没做完。`,
+    stage
+      ? `请直接开始做。做完后先把成果用 group_post 发进群（下一棒和用户都靠它接续），再回一段简短汇报：你做了什么、关键产出是什么、有没有不确定的地方。`
+      : `请直接开始做，做完之后用一段简短的话在群里汇报：你做了什么、产出在哪里（给相对路径）、还有什么没做完。`,
     dryRun ? `注意：本次是演习（dry-run），不要产生真实副作用，只说明你打算怎么做。` : ``,
   ]
     .filter((line) => line !== undefined)
@@ -453,7 +559,7 @@ function buildTaskPrompt({ group, members, bot, text, dryRun, targetNames }) {
 /**
  * 派发：立刻落库并返回，真正的执行在后台跑，跑完回填成群里的一条发言。
  */
-async function dispatch(ctx, { groupId, text, targetIds, dryRun }) {
+async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline }) {
   // 派发正文的上限就按"一整章小说"来：正常章节 3000–10000 字，给到 2 万字足够，
   // 再长也不该在派发这一步被悄悄截断（截断会让 bot 拿到半截原文还照写）。
   const prompt = clampText(text, 20000);
@@ -473,6 +579,9 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun }) {
   );
   if (targets.length === 0) throw httpError(400, 'NO_TARGET', '群里没有可派发的成员');
 
+  // 流水线：一条消息、一串成员，按群成员顺序接力跑完，中途不需要用户再点头。
+  const pipelineMode = pipeline === true;
+
   const userMessage = normalizeMessage({ id: makeId('m_'), role: 'user', text: prompt, at: nowIso() });
   const tasks = [];
   const botMessages = [];
@@ -486,23 +595,26 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun }) {
       botName: member.name,
       prompt,
       dryRun: dryRun === true, // 默认真跑；面板上明确勾「演习」才 dryRun
-      status: 'running',
+      status: pipelineMode ? 'queued' : 'running',
       at: nowIso(),
       bootId: BOOT_ID,
     });
     tasks.push(task);
-    botMessages.push(
-      normalizeMessage({
-        id: makeId('m_'),
-        role: 'bot',
-        botId,
-        botName: member.name,
-        taskId: task.id,
-        text: '',
-        at: nowIso(),
-        pending: true,
-      }),
-    );
+    // 流水线里气泡不预先建：轮到哪一棒才挂「正在执行…」，否则下面几棒会一起闪
+    if (!pipelineMode) {
+      botMessages.push(
+        normalizeMessage({
+          id: makeId('m_'),
+          role: 'bot',
+          botId,
+          botName: member.name,
+          taskId: task.id,
+          text: '',
+          at: nowIso(),
+          pending: true,
+        }),
+      );
+    }
   }
 
   if (tasks.length === 0) throw httpError(400, 'NO_TARGET', '被点名的成员都不存在了，先把它们从群里移出去');
@@ -516,7 +628,8 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun }) {
   });
 
   // 后台执行：不阻塞 HTTP 响应
-  void runAll(ctx, { groupId, group: fresh, members, tasks, prompt });
+  if (pipelineMode) void runPipeline(ctx, { groupId, group: fresh, members, tasks, prompt });
+  else void runAll(ctx, { groupId, group: fresh, members, tasks, prompt });
 
   // 把「到底派给了谁、谁被跳过了」原样回给前端：选中了却没人执行时，面板要能说清原因。
   const requested = Array.isArray(targetIds) && targetIds.length > 0 ? targetIds : group.memberIds;
@@ -530,12 +643,58 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun }) {
       reason: group.memberIds.includes(id) ? '这个 Bot 已经不存在了' : '不在群成员里',
     }));
 
-  return { messageId: userMessage.id, taskIds: tasks.map((t) => t.id), targets: dispatched, skipped };
+  return { messageId: userMessage.id, taskIds: tasks.map((t) => t.id), targets: dispatched, skipped, pipeline: pipelineMode };
+}
+
+/**
+ * 管理型 Bot 在自己那一轮里派出去的下游 run，正文要补进群。
+ * 不补的话，读者只看到主编一句「已安排」，正文永远不露面。
+ */
+function mirrorNested(g, nested, task, nameOf) {
+  for (const item of nested) {
+    const nestedTaskId = `nested:${item.runId}`;
+    if (g.messages.some((m) => m.taskId === nestedTaskId)) continue;
+    const botName = nameOf(item.botId);
+    g.tasks.push(
+      normalizeTask({
+        id: makeId('n_'),
+        botId: item.botId,
+        botName,
+        prompt: item.task,
+        dryRun: item.dryRun,
+        status: item.status,
+        at: item.at || nowIso(),
+        endedAt: item.endedAt || nowIso(),
+        report: item.report,
+        via: task.botName,
+        runId: item.runId,
+      }),
+    );
+    if (!item.text) continue;
+    g.messages.push(
+      normalizeMessage({
+        id: makeId('m_'),
+        role: 'bot',
+        botId: item.botId,
+        botName,
+        taskId: nestedTaskId,
+        text: item.text,
+        report: item.report,
+        via: task.botName,
+        runId: item.runId,
+        at: item.endedAt || nowIso(),
+      }),
+    );
+  }
 }
 
 async function runAll(ctx, { groupId, group, members, tasks, prompt }) {
   // 把「这一批还点名了谁」也写进任务提示：流水线里下一棒的 Bot 才知道上一步是谁在写。
   const targetNames = tasks.map((task) => task.botName);
+  // 下游 Bot 可能不在群里（主编临时派的），名字从这里补
+  const allBots = await listBots(true).catch(() => []);
+  const nameOf = (id) => members.find((m) => m.id === id)?.name ?? allBots.find((b) => b.id === id)?.name ?? id;
+
   await Promise.all(
     tasks.map(async (task) => {
       const bot = members.find((m) => m.id === task.botId);
@@ -543,6 +702,7 @@ async function runAll(ctx, { groupId, group, members, tasks, prompt }) {
         group,
         members,
         bot: bot ?? { name: task.botName },
+        botId: task.botId,
         text: prompt,
         dryRun: task.dryRun,
         targetNames,
@@ -550,11 +710,15 @@ async function runAll(ctx, { groupId, group, members, tasks, prompt }) {
       let report = '';
       let reply = '';
       let error = '';
+      let nested = [];
       try {
         const raw = await runBotTask(ctx, { botId: task.botId, task: taskText, dryRun: task.dryRun });
         report = resultToText(raw);
         if (!report) report = '（运行结束，但没有输出）';
         reply = await readRunReply(report);
+        // 管理型 Bot 会在自己这一轮里再派活给下游（bot_run 套 bot_run）：
+        // 那些 run 的正文必须补进群，否则读者只看到主编一句「已安排」，正文永远不露面。
+        nested = await readNestedDispatches(extractRunId(report));
       } catch (e) {
         error = String(e?.message ?? e);
         report = `⚠️ 执行失败：${error}`;
@@ -576,12 +740,124 @@ async function runAll(ctx, { groupId, group, members, tasks, prompt }) {
             else delete message.report;
             delete message.pending;
           }
+          // 把下游那几轮补成群消息：显示成「码字」自己说的话，带上是谁派的
+          mirrorNested(g, nested, task, nameOf);
         });
       } catch (e) {
         ctx?.logger?.error?.(`[bot-group-chat] 回填失败: ${e?.message ?? e}`);
       }
     }),
   );
+}
+
+/**
+ * 流水线：一条消息、一串成员，按群成员顺序一棒一棒跑，上一棒的正文自动喂给下一棒。
+ * 用户发完就可以走开 —— 中途不需要再点一次「继续」，也不需要逐个授权。
+ */
+async function runPipeline(ctx, { groupId, group, members, tasks, prompt }) {
+  const total = tasks.length;
+  const nameOf = (id) => members.find((m) => m.id === id)?.name ?? id;
+  let upstreamText = '';
+  let upstreamName = '';
+
+  for (let index = 0; index < tasks.length; index += 1) {
+    const task = tasks[index];
+    const member = members.find((m) => m.id === task.botId);
+
+    // 轮到这一棒：任务转 running，气泡挂上「正在执行…」
+    try {
+      await writeGroup(groupId, (g) => {
+        const stored = g.tasks.find((t) => t.id === task.id);
+        if (stored) {
+          stored.status = 'running';
+          stored.startedAt = nowIso();
+        }
+        if (!g.messages.some((m) => m.taskId === task.id)) {
+          g.messages.push(
+            normalizeMessage({
+              id: makeId('m_'),
+              role: 'bot',
+              botId: task.botId,
+              botName: task.botName,
+              taskId: task.id,
+              text: '',
+              at: nowIso(),
+              pending: true,
+            }),
+          );
+        }
+        return g;
+      });
+    } catch (e) {
+      ctx?.logger?.error?.(`[bot-group-chat] 流水线起棒失败: ${e?.message ?? e}`);
+      return;
+    }
+
+    const taskText = buildTaskPrompt({
+      group,
+      members,
+      bot: member ?? { name: task.botName },
+      botId: task.botId,
+      text: prompt,
+      dryRun: task.dryRun,
+      stage: { index: index + 1, total, name: task.botName, upstreamName, upstreamText },
+    });
+
+    let report = '';
+    let reply = '';
+    let error = '';
+    let nested = [];
+    try {
+      const raw = await runBotTask(ctx, { botId: task.botId, task: taskText, dryRun: task.dryRun });
+      report = resultToText(raw);
+      if (!report) report = '（运行结束，但没有输出）';
+      reply = await readRunReply(report);
+      nested = await readNestedDispatches(extractRunId(report));
+    } catch (e) {
+      error = String(e?.message ?? e);
+      report = `⚠️ 执行失败：${error}`;
+    }
+
+    let stopped = false;
+    try {
+      await writeGroup(groupId, (g) => {
+        const stored = g.tasks.find((t) => t.id === task.id);
+        if (stored) {
+          stored.status = error ? 'failed' : 'done';
+          stored.endedAt = nowIso();
+          if (error) stored.error = error;
+          else stored.report = report;
+        }
+        const message = g.messages.find((m) => m.taskId === task.id);
+        if (message) {
+          message.text = reply || report;
+          if (reply && report) message.report = report;
+          else delete message.report;
+          delete message.pending;
+        }
+        mirrorNested(g, nested, task, nameOf);
+        // 这一棒失败就别让后面的棒一直「排队中」——标成跳过并说明原因
+        if (error) {
+          stopped = true;
+          for (const rest of g.tasks) {
+            if (rest.status !== 'queued') continue;
+            if (!tasks.some((t) => t.id === rest.id)) continue;
+            rest.status = 'skipped';
+            rest.error = `上一棒（${task.botName}）失败，流水线中止`;
+            rest.endedAt = nowIso();
+          }
+        }
+      });
+    } catch (e) {
+      ctx?.logger?.error?.(`[bot-group-chat] 流水线回填失败: ${e?.message ?? e}`);
+      return;
+    }
+
+    if (stopped) return;
+    // 传给下一棒的素材：优先用回答正文，没有就用报告；上限按「一整章」给
+    upstreamText = clampText(reply || report, 20000);
+    upstreamName = task.botName;
+  }
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -841,6 +1117,7 @@ function makeRoutes(ctx) {
             text: str(body.text),
             targetIds: Array.isArray(body.targetIds) ? body.targetIds : undefined,
             dryRun: body.dryRun === true,
+            pipeline: body.pipeline === true,
           });
           ok(res, value);
         } catch (e) {
@@ -849,6 +1126,155 @@ function makeRoutes(ctx) {
       },
     },
   ];
+}
+
+// ---------------------------------------------------------------- 群总线（给 Bot 用的两个工具）
+//
+// 为什么需要它：Bot 跑起来只拿得到「注册进工具注册表」的工具（DSH 原生的 read/write/pwsh 并不在里面），
+// 所以主编读不到下游写的正文、码字也贴不出稿子，内容只能靠「运行报告」这根线传，链条必断。
+// 这两个工具把群本身当成一条总线：group_post 把成果写进群，group_read 把最近的群聊读回来。
+
+const BUS_MAX_TEXT = 20000;
+const BUS_MAX_READ = 100;
+
+/** 所有群（带消息），单个读失败就当没有。 */
+async function loadAllGroups() {
+  const files = await listGroupFiles();
+  const groups = await Promise.all(files.map((file) => loadGroup(path.basename(file, '.json')).catch(() => null)));
+  return groups.filter((group) => group && group.id);
+}
+
+/** 按「群 id / 群名 / Bot 所在的唯一群」定位一个群。 */
+async function resolveGroupRef({ groupId, botId }) {
+  const wanted = str(groupId).trim();
+  const me = str(botId).trim();
+  const groups = await loadAllGroups();
+  if (wanted) {
+    const hit = groups.find((group) => group.id === wanted) ?? groups.find((group) => group.name === wanted);
+    if (hit) return hit;
+    throw httpError(404, 'NO_SUCH_GROUP', `没有这个群：${wanted}`);
+  }
+  if (!me) throw httpError(400, 'GROUP_REQUIRED', '要么给 groupId，要么给 botId（这样我才知道你在哪个群）');
+  const mine = groups.filter((group) => group.memberIds.includes(me));
+  if (mine.length === 1) return mine[0];
+  if (mine.length === 0) throw httpError(404, 'NO_SUCH_GROUP', `Bot ${me} 不在任何群里`);
+  throw httpError(
+    400,
+    'GROUP_AMBIGUOUS',
+    `Bot ${me} 在 ${mine.length} 个群里：${mine.map((group) => `${group.name}(${group.id})`).join('、')}，请指定 groupId`,
+  );
+}
+
+/** group_post 的实现：把一段正文贴进群，返回一句给模型看的确认。 */
+async function postToGroup({ groupId, botId, text }) {
+  const body = str(text);
+  if (!body.trim()) throw httpError(400, 'EMPTY_MESSAGE', 'text 不能为空');
+  const group = await resolveGroupRef({ groupId, botId });
+  const me = str(botId).trim();
+  const bots = await listBots(true).catch(() => []);
+  const botName = bots.find((bot) => bot.id === me)?.name ?? (me || '群里的 Bot');
+  const clipped = body.length > BUS_MAX_TEXT;
+  const message = normalizeMessage({
+    role: 'bot',
+    botId: me || undefined,
+    botName,
+    text: clampText(body, BUS_MAX_TEXT),
+    at: nowIso(),
+  });
+  await writeGroup(group.id, (draft) => {
+    draft.messages.push(message);
+    return draft;
+  });
+  const head = clampText(body.trim().replace(/\s+/g, ' '), 40);
+  return `已发进群「${group.name}」：${head}（${message.text.length} 字${clipped ? '，超出 2 万字的部分已截断' : ''}）`;
+}
+
+/** group_read 的实现：把最近的群消息读成一段纯文本。 */
+async function readFromGroup({ groupId, botId, limit }) {
+  const group = await resolveGroupRef({ groupId, botId });
+  const wanted = Number(limit);
+  const max = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.floor(wanted), BUS_MAX_READ) : 20;
+  const bots = await listBots(true).catch(() => []);
+  const nameOf = (id) => bots.find((bot) => bot.id === id)?.name ?? (id || '未知');
+  const picked = group.messages.slice(-max);
+  if (picked.length === 0) return `群「${group.name}」还没有任何消息。`;
+  const lines = picked.map((message) => {
+    const who = message.role === 'user' ? '作者' : message.botName || nameOf(message.botId);
+    const via = message.via ? `（${message.via} 派）` : '';
+    const body = message.pending ? '（还在跑…）' : message.text;
+    return `【${who}${via}】${clampText(body, CONTEXT_CHARS)}`;
+  });
+  return `群「${group.name}」最近 ${lines.length} 条（从旧到新）：\n${lines.join('\n')}`;
+}
+
+/**
+ * 两个工具的声明。
+ *
+ * 用裸 JSON Schema 而不是 defineTool：defineTool 的 parameters 走的是「每属性声明」的 DSL，
+ * 而 register() 只校验 output，参数按 JSON Schema 直接喂给模型更省事，也不用把 @deepseek-ai/dsh-tools
+ * 拉进这个插件的依赖（profile 里解析不到 asar 内的包）。
+ */
+function groupBusTools() {
+  return [
+    {
+      name: 'group_post',
+      description:
+        '把内容发到本 Bot 所在的聊天群（正文、大纲、审稿意见都可以）。群里的人和主控 Bot 都能看到。写完一章就用它交稿，不要只在回答里说「已完成」。',
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: '要发进群的完整内容，最多 2 万字' },
+          groupId: { type: 'string', description: '群 id 或群名；不传就按 botId 反查（只在一个群里时）' },
+          botId: { type: 'string', description: '发言的 Bot id，用来署名' },
+        },
+        required: ['text'],
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
+      },
+      async execute(args) {
+        return postToGroup({ groupId: str(args?.groupId), botId: str(args?.botId), text: str(args?.text) });
+      },
+    },
+    {
+      name: 'group_read',
+      description:
+        '读本 Bot 所在群最近的消息（谁说了什么、上一棒的产物）。派下一棒之前先看一眼，别重复劳动，也别编造没写过的东西。',
+      parameters: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string', description: '群 id 或群名；不传就按 botId 反查' },
+          botId: { type: 'string', description: 'Bot id，用来反查它所在的群' },
+          limit: { type: 'number', description: '读最近多少条，默认 20，最多 100' },
+        },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
+      },
+      async execute(args) {
+        return readFromGroup({ groupId: str(args?.groupId), botId: str(args?.botId), limit: args?.limit });
+      },
+    },
+  ];
+}
+
+/** 把群总线工具注册进宿主的工具注册表（注册即对模型可见）。 */
+function registerGroupBus(ctx) {
+  const tools = ctx?.tools;
+  if (!tools || typeof tools.register !== 'function') {
+    ctx?.logger?.warn?.('[bot-group-chat] 宿主没有 tools.register，群总线工具（group_post/group_read）不可用');
+    return;
+  }
+  for (const definition of groupBusTools()) {
+    try {
+      tools.register(definition);
+      ctx?.logger?.info?.(`[bot-group-chat] 已注册工具 ${definition.name}`);
+    } catch (e) {
+      ctx?.logger?.error?.(`[bot-group-chat] 注册工具 ${definition.name} 失败: ${e?.message ?? e}`);
+    }
+  }
 }
 
 // ---------------------------------------------------------------- 入口
@@ -878,4 +1304,23 @@ export function apply(ctx, config) {
       ctx?.logger?.error?.(`[bot-group-chat] 注册 ${route.path} 失败: ${e?.message ?? e}`);
     }
   }
+
+  // 群总线：Bot 之间靠这两个工具交换正文（否则下游写完的稿子在群里根本看不到）
+  registerGroupBus(ctx);
 }
+
+// 冒烟测试/调试用：把运行记录的解析函数与群总线暴露出来（不影响宿主装载）
+export {
+  extractRunId,
+  findRunFile,
+  loadRun,
+  lastLlmOutput,
+  nestedCallsFromRun,
+  readRunReply,
+  readNestedDispatches,
+  runCost,
+  resolveGroupRef,
+  postToGroup,
+  readFromGroup,
+  groupBusTools,
+};
