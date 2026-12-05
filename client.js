@@ -472,6 +472,24 @@ window.__ModuleLoader__.load({
             { style: { display: 'flex', alignItems: 'baseline', gap: '6px', fontSize: '11px', color: T.text3 } },
             h('span', { style: { fontWeight: 600, color: T.text2 } }, isUser ? '我' : name),
             h('span', null, fmtTime(message.at)),
+            // 嵌套派发：这条是别的 Bot（比如主编）派下来的，得让读者看得见来源
+            message.via
+              ? h(
+                  'span',
+                  {
+                    title: `由「${message.via}」派发`,
+                    style: {
+                      padding: '0 5px',
+                      borderRadius: T.radiusSm,
+                      border: `1px solid ${T.border}`,
+                      color: T.text3,
+                      fontSize: '10px',
+                      lineHeight: '15px',
+                    },
+                  },
+                  `${message.via} 派发`,
+                )
+              : null,
           ),
           h(
             'div',
@@ -555,6 +573,16 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState('');
       const [targets, setTargets] = React.useState({});
       const [dryRun, setDryRun] = React.useState(false);
+      // 「一口气跑完」：一条消息让群里成员按成员顺序接力跑完，中途不用再点继续。
+      // 默认开 —— 用户的原话就是「不希望一次一次去授权」。选择存在 localStorage 里。
+      const [pipeline, setPipeline] = React.useState(() => {
+        try {
+          const saved = window.localStorage.getItem('dsh-bot-group-chat:pipeline');
+          return saved === null ? true : saved === '1';
+        } catch {
+          return true;
+        }
+      });
       const [sending, setSending] = React.useState(false);
       const [error, setError] = React.useState('');
       const [dialog, setDialog] = React.useState(null);
@@ -704,6 +732,16 @@ window.__ModuleLoader__.load({
       const runningCount = (detail?.tasks ?? []).filter((task) => task.status === 'running').length;
       const selectedIds = members.filter((m) => targets[m.id]).map((m) => m.id);
 
+      // 记住「一口气跑完」开关，下次打开面板还是用户上次的选择。
+      const setPipelinePref = (next) => {
+        setPipeline(next);
+        try {
+          window.localStorage.setItem('dsh-bot-group-chat:pipeline', next ? '1' : '0');
+        } catch {
+          // localStorage 不可用时只影响记忆，不影响功能
+        }
+      };
+
       const createGroup = async ({ name, memberIds }) => {
         const group = await api('/group/create', { method: 'POST', body: { name, memberIds } });
         setDialog(null);
@@ -722,7 +760,8 @@ window.__ModuleLoader__.load({
         const box = draftRef.current;
         const text = ((box ? box.value : draft) || '').trim();
         if (!text || sending || !activeId) return;
-        if (selectedIds.length === 0) {
+        // 流水线模式下不需要点名：全群按成员顺序接力，一条消息跑到底。
+        if (!pipeline && selectedIds.length === 0) {
           setError('先选一个要 @ 的成员');
           return;
         }
@@ -731,13 +770,23 @@ window.__ModuleLoader__.load({
         try {
           const payload = await api('/dispatch', {
             method: 'POST',
-            body: { groupId: activeId, text, targetIds: selectedIds, dryRun },
+            body: {
+              groupId: activeId,
+              text,
+              targetIds: pipeline ? undefined : selectedIds,
+              dryRun,
+              pipeline,
+            },
           });
           if (box) box.value = '';
           setDraft('');
           const who = (payload?.targets ?? []).map((item) => `@${item.name}`);
           const skipped = payload?.skipped ?? [];
-          const head = who.length > 0 ? `已派发给 ${who.join('、')}` : '已派发';
+          const head = payload?.pipeline
+            ? `流水线已开始（${who.length} 棒：${who.join(' → ')}）`
+            : who.length > 0
+              ? `已派发给 ${who.join('、')}`
+              : '已派发';
           const tail = dryRun ? '（演习）' : '';
           const miss = skipped.length > 0 ? `；没派出去：${skipped.map((item) => `${item.name}（${item.reason}）`).join('、')}` : '';
           setNotice(`${head}${tail}${miss}`);
@@ -996,9 +1045,11 @@ window.__ModuleLoader__.load({
                 // 把「选了几个」直接写出来：光看按钮颜色还不够确定，这里给个 2/3 的硬数字。
                 members.length === 0
                   ? '派发给'
-                  : selectedIds.length === 0
-                    ? '派发给：还没选成员'
-                    : `派发给 ${selectedIds.length}/${members.length} 位`,
+                  : pipeline
+                    ? `流水线：按下面成员顺序跑 ${members.length} 棒`
+                    : selectedIds.length === 0
+                      ? '派发给：还没选成员'
+                      : `派发给 ${selectedIds.length}/${members.length} 位`,
               ),
               members.length === 0
                 ? h('span', { style: { fontSize: '11px', color: T.err } }, '群里还没有成员，先点「成员」拉人进来')
@@ -1064,7 +1115,19 @@ window.__ModuleLoader__.load({
                     selectedIds.length === members.length ? '清空选择' : '全选',
                   )
                 : null,
-              h('span', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '4px' } },
+              h('span', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '10px' } },
+                h('label', {
+                  style: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: pipeline ? T.text2 : T.text3, cursor: 'pointer', fontWeight: pipeline ? 600 : 400 },
+                  title: '一条消息让全群按成员顺序接力跑完：上一棒的正文自动交给下一棒，中途不用你再点继续',
+                },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: pipeline,
+                    onChange: (event) => setPipelinePref(event.target.checked),
+                    style: { margin: 0 },
+                  }),
+                  '一口气跑完',
+                ),
                 h('label', { style: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: T.text3, cursor: 'pointer' } },
                   h('input', {
                     type: 'checkbox',
@@ -1130,7 +1193,9 @@ window.__ModuleLoader__.load({
                     void send();
                   }
                 },
-                placeholder: '写下要派发的事；点成员名字选中（选中的会变蓝），Enter 发送',
+                placeholder: pipeline
+                  ? '写一件事，一条消息让全群按成员顺序跑完：Enter 发送'
+                  : '写下要派发的事；点成员名字选中（选中的会变实线边），Enter 发送',
                 rows: 3,
                 style: {
                   flex: 1,
@@ -1150,14 +1215,18 @@ window.__ModuleLoader__.load({
               h(Button, {
                 kind: 'primary',
                 onClick: send,
-                disabled: sending || !draft.trim() || selectedIds.length === 0,
+                disabled: sending || !draft.trim() || (!pipeline && selectedIds.length === 0),
                 style: { height: '34px', padding: '0 16px' },
-                title: dryRun
-                  ? `演习：发给 ${selectedIds.length} 位成员，不会产生真实副作用`
-                  : `真实执行：发给 ${selectedIds.length} 位成员`,
+                title: pipeline
+                  ? `一口气跑完：按群成员顺序跑 ${members.length} 棒，上一棒的正文自动交给下一棒，中途不用你再点`
+                  : dryRun
+                    ? `演习：发给 ${selectedIds.length} 位成员，不会产生真实副作用`
+                    : `真实执行：发给 ${selectedIds.length} 位成员`,
               }, sending
                 ? '派发中…'
-                : `${dryRun ? '演习' : '派发'}${selectedIds.length ? ` · ${selectedIds.length}` : ''}`),
+                : pipeline
+                  ? `${dryRun ? '演习流水线' : '流水线'} · ${members.length}`
+                  : `${dryRun ? '演习' : '派发'}${selectedIds.length ? ` · ${selectedIds.length}` : ''}`),
             ),
           ),
         );
