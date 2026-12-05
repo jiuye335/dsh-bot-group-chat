@@ -416,6 +416,9 @@ await check('选中的成员看得清但不刺眼（实线边 + ✓ + 数字回�
   assert.ok(src.includes('派发给 ${selectedIds.length}/${members.length} 位'), '要回显「选了几位」');
   assert.ok(src.includes('已派发给'), '派发成功后要有确认条');
   assert.ok(src.includes('aria-pressed'), '选中态要带 aria-pressed');
+  // 进群默认谁都不选（用户明确要求：别替人勾满，想派谁自己点）
+  assert.ok(src.includes('setTargets({});'), '切群/进群后 @ 目标必须清空');
+  assert.ok(!src.includes('for (const id of next.group.memberIds) map[id] = true'), '不许再默认全选');
 
   const host = await readFile(path.join(root, 'index.js'), 'utf8');
   assert.ok(host.includes('targets: dispatched'), '服务端要把真正执行的成员回给前端');
