@@ -1,0 +1,51 @@
+{
+  "name": "dsh-bot-group-chat",
+  "version": "0.4.4",
+  "type": "module",
+  "description": "把已有的 dsh-bot 机器人拉进一个聊天群：@ 谁，谁就真实执行一次任务，运行报告回流到群里。",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "bots",
+    "group-chat",
+    "multi-agent",
+    "task-dispatch"
+  ],
+  "author": "jiuye335",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jiuye335/dsh-bot-group-chat.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jiuye335/dsh-bot-group-chat/issues"
+  },
+  "homepage": "https://github.com/jiuye335/dsh-bot-group-chat#readme",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    }
+  },
+  "engines": {
+    "dsh": ">=0.1.0-0"
+  }
+}
