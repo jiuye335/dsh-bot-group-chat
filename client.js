@@ -670,7 +670,7 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
-      // 切群 → 载入详情，并把 @目标 重置为全员
+      // 切群 → 载入详情。@目标 默认留空：进群先谁都不选，别替用户勾满。
       React.useEffect(() => {
         if (!activeId) {
           setDetail(null);
@@ -683,9 +683,7 @@ window.__ModuleLoader__.load({
             const next = await getState(activeId);
             if (cancelled) return;
             setDetail(next);
-            const map = {};
-            for (const id of next.group.memberIds) map[id] = true;
-            setTargets(map);
+            setTargets({});
           } catch (e) {
             if (!cancelled) setError(errorText(e));
           }
