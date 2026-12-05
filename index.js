@@ -793,8 +793,10 @@ async function runPipeline(ctx, { groupId, group, members, tasks, prompt }) {
       return;
     }
 
+    // 每一棒都重读一次群：上一棒刚贴进群的正文也要进这一棒的上下文
+    const liveGroup = (await loadGroup(groupId).catch(() => null)) ?? group;
     const taskText = buildTaskPrompt({
-      group,
+      group: liveGroup,
       members,
       bot: member ?? { name: task.botName },
       botId: task.botId,
