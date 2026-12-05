@@ -42,6 +42,21 @@ const CONTEXT_MESSAGES = 8;
 /** 历史消息带进任务上下文时每条留多少字（小说交接要够看，别再按电报截断）。 */
 const CONTEXT_CHARS = 2000;
 
+/**
+ * 群进度卡：给 Bot 的「压缩版上下文」。
+ *
+ * 为什么要它：一条消息派出六棒时，每棒都带「最近 8 条 × 2000 字」的原始记录，几万字反复
+ * 喂进 6 个模型调用里，钱和时间都花在重复读同一段历史上。进度卡只留「已经定了什么、
+ * 进度到哪、还差什么改」，原文留在群里给人看（Bot 要细节还能 group_read）。
+ */
+const CARD_FIELDS = ['setting', 'outline', 'chapters', 'toFix'];
+/** 卡里每段最多多少字（注入时再收一次，防止一张卡把预算吃光）。 */
+const CARD_FIELD_CHARS = 700;
+/** 有进度卡时，原始历史只带最近几条（剩下的靠卡和 group_read）。 */
+const CARD_MESSAGES = 3;
+/** 一张卡渲染出来最多多少字。 */
+const CARD_TOTAL_CHARS = 2400;
+
 /** 本次宿主进程的标记：用来识别重启后残留的 running 任务。 */
 const BOOT_ID = `boot_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
@@ -62,6 +77,17 @@ function str(value, fallback = '') {
 function clampText(value, max) {
   const text = String(value ?? '').trim();
   return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+/** 「3 分钟前」这种粗粒度时间：进度卡的更新戳用，别在提示里塞 ISO 串。 */
+function fmtAgo(iso) {
+  const ms = Date.parse(String(iso ?? ''));
+  if (!Number.isFinite(ms)) return '';
+  const diff = Date.now() - ms;
+  if (diff < 60e3) return '刚刚';
+  if (diff < 3600e3) return `${Math.floor(diff / 60e3)} 分钟前`;
+  if (diff < 86400e3) return `${Math.floor(diff / 3600e3)} 小时前`;
+  return `${Math.floor(diff / 86400e3)} 天前`;
 }
 
 async function readJson(file, fallback) {
@@ -168,9 +194,41 @@ function normalizeGroup(raw) {
     memberIds: Array.isArray(raw.memberIds) ? raw.memberIds.filter((id) => typeof id === 'string') : [],
     createdAt: str(raw.createdAt, nowIso()),
     updatedAt: str(raw.updatedAt, nowIso()),
+    // 进度卡是「替 Bot 省上下文」的那张纸；老群没有就是四段空文本
+    card: normalizeCard(raw.card),
     messages: messages.filter((m) => m && typeof m === 'object').map(normalizeMessage),
     tasks: tasks.filter((t) => t && typeof t === 'object').map(normalizeTask),
   };
+}
+
+function normalizeCard(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const card = {};
+  for (const field of CARD_FIELDS) card[field] = str(source[field]);
+  card.updatedAt = str(source.updatedAt);
+  card.updatedBy = str(source.updatedBy);
+  return card;
+}
+
+/** 卡里有没有内容（全空就当没有卡，退回按原始历史走）。 */
+function hasCardContent(card) {
+  if (!card || typeof card !== 'object') return false;
+  return CARD_FIELDS.some((field) => str(card[field]).trim() !== '');
+}
+
+/** 把进度卡渲染成提示里的一段（没内容就返回空串）。 */
+function renderCard(card) {
+  if (!hasCardContent(card)) return '';
+  const labels = { setting: '设定要点', outline: '大纲进度', chapters: '已完成章节', toFix: '待改要点' };
+  const parts = [];
+  for (const field of CARD_FIELDS) {
+    const value = str(card[field]).trim();
+    if (!value) continue;
+    parts.push(`【${labels[field]}】\n${clampText(value, CARD_FIELD_CHARS)}`);
+  }
+  const body = clampText(parts.join('\n'), CARD_TOTAL_CHARS);
+  const stamp = card.updatedAt ? `（更新于 ${fmtAgo(card.updatedAt)}${card.updatedBy ? `，${card.updatedBy}` : ''}）` : '';
+  return `【群进度卡】这是这个群目前的「已定事实」，比原始聊天记录更可信${stamp}：\n${body}`;
 }
 
 function normalizeMessage(raw) {
@@ -502,11 +560,11 @@ async function runBotTask(ctx, { botId, task, dryRun }) {
 
 // ---------------------------------------------------------------- 派发
 
-function renderContext(group, members) {
+function renderContext(group, members, limit = CONTEXT_MESSAGES) {
   const nameOf = (botId) => members.find((m) => m.id === botId)?.name ?? botId;
   const lines = group.messages
     .filter((message) => message.role === 'user' || (message.role === 'bot' && !message.pending))
-    .slice(-CONTEXT_MESSAGES)
+    .slice(-limit)
     .map((message) => {
       const who = message.role === 'user' ? '用户' : nameOf(message.botId ?? '');
       return `[${who}] ${clampText(message.text, CONTEXT_CHARS)}`;
@@ -517,7 +575,9 @@ function renderContext(group, members) {
 /** 把一条群消息 + 群上下文拼成该 Bot 的任务描述。 */
 function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames, stage, round }) {
   const roster = members.map((m) => `· ${m.name}${m.missing ? '（已不存在）' : m.role ? ` — ${m.role}` : ''}`).join('\n');
-  const history = renderContext(group, members);
+  // 有进度卡就少喂原始历史：卡里是压缩过的「已定事实」，原文留给 group_read
+  const card = renderCard(group.card);
+  const history = renderContext(group, members, card ? CARD_MESSAGES : CONTEXT_MESSAGES);
   const selfId = str(botId) || str(bot?.id);
   return [
     `你正在一个聊天群里工作。`,
@@ -525,12 +585,18 @@ function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames
     `群成员：`,
     roster,
     Array.isArray(targetNames) && targetNames.length > 1 ? `这次用户一起点名了：${targetNames.join('、')}（各做各的，不用替别人干）` : '',
+    card ? `` : '',
+    card,
     ``,
-    history ? `最近的群聊记录（从旧到新）：\n${history}` : `（群里还没有别的消息）`,
+    history
+      ? `${card ? '最近的群聊记录（卡里没有的细节才看这里）' : '最近的群聊记录（从旧到新）'}：\n${history}`
+      : `（群里还没有别的消息）`,
     ``,
     `【群总线】群里有专门的两个工具，成果一定要走它们，否则别人在群里看不到：`,
     `- group_post：参数 text 放完整内容（正文/大纲/审稿意见直接贴，最多 2 万字），会自动发进群并署名你；`,
     `- group_read：想看群里前面谁写了什么就用它（默认最近 20 条）。`,
+    `- group_note：更新群进度卡（设定要点 setting / 大纲进度 outline / 已完成章节 chapters / 待改要点 toFix）。`,
+    `  写完一章、定下新设定、或给出关键修改意见之后，**顺手更新对应那一段**，下一棒就不用重读几万字聊天记录。`,
     `- 你派活给下游时，能在 task 里把上游正文贴过去就贴过去；贴不下就在 task 里写明「先用 group_read 看群里的最新正文」。`,
     round === 2
       ? [
@@ -1159,6 +1225,32 @@ function makeRoutes(ctx) {
     },
     {
       kind: 'exact',
+      path: `${API_PREFIX}/group/card`,
+      handler: async (req, res) => {
+        if (await guard(req, res, 'POST')) return;
+        try {
+          const body = await readJsonBody(req);
+          const groupId = str(body.groupId);
+          if (!/^g_[a-z0-9]{4,40}$/.test(groupId)) throw httpError(400, 'INVALID_ARGS', 'groupId 不合法');
+          const updated = await writeGroup(groupId, (g) => {
+            const current = normalizeCard(g.card);
+            const env = body.card && typeof body.card === 'object' ? body.card : {};
+            for (const field of CARD_FIELDS) {
+              if (env[field] !== undefined) current[field] = clampText(env[field], CARD_FIELD_CHARS * 4);
+            }
+            current.updatedAt = nowIso();
+            current.updatedBy = '作者';
+            g.card = current;
+            return g;
+          });
+          ok(res, { id: updated.id, card: updated.card });
+        } catch (e) {
+          fail(res, e);
+        }
+      },
+    },
+    {
+      kind: 'exact',
       path: `${API_PREFIX}/group/delete`,
       handler: async (req, res) => {
         if (await guard(req, res, 'POST')) return;
@@ -1210,7 +1302,7 @@ function makeRoutes(ctx) {
           if (!group) throw httpError(404, 'NO_SUCH_GROUP', '群不存在');
           const bots = await listBots().catch(() => []);
           ok(res, {
-            group: { id: group.id, name: group.name, memberIds: group.memberIds, createdAt: group.createdAt },
+            group: { id: group.id, name: group.name, memberIds: group.memberIds, createdAt: group.createdAt, card: group.card },
             members: group.memberIds.map((id) => {
               const bot = bots.find((b) => b.id === id);
               return bot ?? { id, name: id, role: '', missing: true };
@@ -1324,6 +1416,47 @@ async function postToGroup({ groupId, botId, text }) {
   return `已发进群「${group.name}」：${head}（${message.text.length} 字${clipped ? '，超出 2 万字的部分已截断' : ''}）`;
 }
 
+/**
+ * group_note / 「编辑进度卡」的实现：改卡里的一段（或整张卡）。
+ *
+ * 只改传进来的字段，没传的保持原样 —— 六棒各写各的那一段，不会互相清空。
+ */
+async function updateCard({ groupId, botId, section, text, append, card }) {
+  const group = await resolveGroupRef({ groupId, botId });
+  const me = str(botId).trim();
+  const bots = me ? await listBots(true).catch(() => []) : [];
+  const author = me ? bots.find((bot) => bot.id === me)?.name ?? me : '';
+  let changed = [];
+  const next = await writeGroup(group.id, (draft) => {
+    const current = draft.card && typeof draft.card === 'object' ? normalizeCard(draft.card) : normalizeCard();
+    const applyOne = (field, value) => {
+      const body = str(value).trim();
+      if (!body) return;
+      current[field] = append === true && str(current[field]).trim() ? `${current[field].trim()}\n${body}` : body;
+      changed.push(field);
+    };
+    if (card && typeof card === 'object') {
+      for (const field of CARD_FIELDS) if (card[field] !== undefined) applyOne(field, card[field]);
+    } else {
+      const field = str(section).trim() || 'toFix';
+      if (!CARD_FIELDS.includes(field)) {
+        throw httpError(400, 'INVALID_ARGS', `section 只能是 ${CARD_FIELDS.join(' / ')}`);
+      }
+      applyOne(field, text);
+    }
+    if (changed.length === 0) throw httpError(400, 'EMPTY_MESSAGE', '要更新的内容不能为空');
+    current.updatedAt = nowIso();
+    current.updatedBy = author || '作者';
+    draft.card = current;
+    return draft;
+  });
+  const labels = { setting: '设定要点', outline: '大纲进度', chapters: '已完成章节', toFix: '待改要点' };
+  const names = [...new Set(changed)].map((field) => labels[field]).join('、');
+  const body = next.card;
+  const head = CARD_FIELDS.map((field) => `${labels[field]}：${clampText(body[field] || '（空）', 60)}`).join(' | ');
+  return `已更新群「${group.name}」的进度卡（${names}，作者 ${author || '作者'}）。当前：${head}`;
+}
+
 /** group_read 的实现：把最近的群消息读成一段纯文本。 */
 async function readFromGroup({ groupId, botId, limit }) {
   const group = await resolveGroupRef({ groupId, botId });
@@ -1390,6 +1523,38 @@ function groupBusTools() {
       },
       async execute(args) {
         return readFromGroup({ groupId: str(args?.groupId), botId: str(args?.botId), limit: args?.limit });
+      },
+    },
+    {
+      name: 'group_note',
+      description:
+        '更新群进度卡（这张卡是下一棒 Bot 唯一的「已定事实」来源，比聊天记录更可信）。写完一章就更新 chapters，定下新设定就更新 setting，给出关键修改意见就更新 toFix。只改你传的那一段，没传的保持原样。',
+      parameters: {
+        type: 'object',
+        properties: {
+          section: {
+            type: 'string',
+            description: '要更新哪一段：setting（设定要点）/ outline（大纲进度）/ chapters（已完成章节）/ toFix（待改要点）',
+          },
+          text: { type: 'string', description: '这一段的新内容（最多 700 字，写要点不要写全文；append=true 时追加到末尾）' },
+          append: { type: 'boolean', description: 'true = 追加到这一段末尾，默认 false = 整段替换' },
+          groupId: { type: 'string', description: '群 id 或群名；不传就按 botId 反查' },
+          botId: { type: 'string', description: '更新者的 Bot id，用来署名' },
+        },
+        required: ['section', 'text'],
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
+      },
+      async execute(args) {
+        return updateCard({
+          groupId: str(args?.groupId),
+          botId: str(args?.botId),
+          section: str(args?.section),
+          text: str(args?.text),
+          append: args?.append === true,
+        });
       },
     },
   ];
@@ -1459,5 +1624,8 @@ export {
   resolveGroupRef,
   postToGroup,
   readFromGroup,
+  updateCard,
+  renderCard,
+  hasCardContent,
   groupBusTools,
 };
