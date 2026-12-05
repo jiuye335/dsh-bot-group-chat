@@ -1,0 +1,10 @@
+# dsh-bot-group-chat — 把已有的 dsh-bot 拉进一个聊天群。
+#
+# 群成员直接复用 ~/.dsh/bot/bots 下已有的 Bot（本插件只读它们的身份，
+# 派发时通过 @zifeng1023/dsh-bot 注册的 bot_run 工具真实执行一次任务，
+# 因此预算 / dry-run / 快照 / 记忆全部沿用原插件的行为）。
+#
+# 下面这一行只负责把插件挂上；配置项都有默认值。
+- insert:
+    - id: bot-group-chat
+      name: 'dsh-bot-group-chat'
