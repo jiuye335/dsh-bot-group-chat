@@ -1,6 +1,6 @@
 {
   "name": "dsh-bot-group-chat",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "type": "module",
   "description": "把已有的 dsh-bot 机器人拉进一个聊天群：@ 谁，谁就真实执行一次任务；群内置群总线（group_post / group_read），Bot 之间的产出能互相传。",
   "main": "./index.js",
