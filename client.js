@@ -1,0 +1,1264 @@
+/**
+ * dsh-bot-group-chat — Client half.
+ *
+ * 侧边栏一个入口 + 一个 main 面板：左边是群列表，右边是群会话。
+ *
+ * 交互契约（和 Host 侧的 dispatch 对应）：
+ *   在输入框里写字 → 选中要 @ 的成员 → 「派发」→
+ *   每个被点名的 Bot 真实跑一次任务，跑完把运行报告作为它在群里的一条发言回填。
+ *
+ * 真正的执行、预算、dry-run 拦截全在 Host 侧（复用 dsh-bot 的 bot_run），
+ * 这里只负责把状态画出来，任何请求失败都降级成一行可读的错误，不炸宿主。
+ */
+
+window.__ModuleLoader__.load({
+  id: 'dsh-bot-group-chat',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+    const { useState } = React;
+
+    const NS = 'dsh-bot-group-chat';
+    const API = '/_dsh-bot-group-chat';
+
+    // ------------------------------------------------ 设计令牌
+    const T = {
+      bg: 'var(--dsw-alias-bg-base)',
+      l1: 'var(--dsw-alias-bg-layer-1)',
+      l2: 'var(--dsw-alias-bg-layer-2)',
+      l3: 'var(--dsw-alias-bg-layer-3)',
+      border: 'var(--dsw-alias-border-l1)',
+      border2: 'var(--dsw-alias-border-l2)',
+      text: 'var(--dsw-alias-label-primary)',
+      text2: 'var(--dsw-alias-label-secondary)',
+      text3: 'var(--dsw-alias-label-tertiary)',
+      brand: 'var(--dsw-alias-brand-primary)',
+      brandFg: 'var(--dsw-alias-label-primary-foreground)',
+      btn: 'var(--dsw-alias-button-primary-fill)',
+      btnHover: 'var(--dsw-alias-button-primary-hover)',
+      hover: 'var(--dsw-alias-interactive-bg-hover)',
+      ok: 'var(--dsw-alias-state-success-primary)',
+      warn: 'var(--dsw-alias-state-warn-primary)',
+      err: 'var(--dsw-alias-state-error-primary)',
+      radius: 'var(--dsw-radius-md)',
+      radiusSm: 'var(--dsw-radius-sm)',
+      radiusLg: 'var(--dsw-radius-lg)',
+      font: 'var(--dsw-font-family)',
+      shadow: 'var(--dsw-shadow-lv3)',
+      focus: 'var(--dsw-focus-ring-color)',
+    };
+
+    // ------------------------------------------------ HTTP
+
+    async function api(pathname, options) {
+      const init = { ...(options ?? {}) };
+      if (init.body !== undefined && typeof init.body !== 'string') {
+        init.body = JSON.stringify(init.body);
+        init.headers = { 'content-type': 'application/json', ...(init.headers ?? {}) };
+      }
+      init.headers = { accept: 'application/json', ...(init.headers ?? {}) };
+      const response = await fetch(API + pathname, init);
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (!response.ok || (payload && payload.ok === false)) {
+        const message =
+          (payload && payload.message) ||
+          (response.status === 404 ? '接口不存在：插件可能没装上或宿主没重启' : `请求失败（HTTP ${response.status}）`);
+        const error = new Error(message);
+        error.code = payload?.code;
+        throw error;
+      }
+      return payload?.value;
+    }
+
+    const getState = (id) => api(`/state?id=${encodeURIComponent(id)}`);
+    const getGroups = () => api('/groups');
+    const getBots = () => api('/bots');
+
+    // ------------------------------------------------ 语音输入（复用 dsh-voice-scribe）
+    //
+    // 群聊面板不自己录音、也不自己调 ASR。宿主输入框那颗麦克风是 dsh-voice-scribe
+    // 注册在 conversation.input.right 槽位上的；插件之间没有「把别的插件的槽位 UI
+    // 渲染进我这个面板」的接口，所以它的按钮搬不过来 —— 但它整条录音流程挂在
+    // 自己的全局快捷键上（window 捕获阶段监听 keydown / keyup），写回文字时又按
+    // [data-composer-card] 找输入框。于是这里只做两件很薄的事，录音、识别引擎、
+    // 设备选择、语言、云端 Key 全都还是它自己那一套，一行 ASR 代码都不重写：
+    //   1. 给本面板的输入卡片打上 data-composer-card，让它的热键守卫和文字写回
+    //      都认得这格输入框（面板开着时宿主输入框本来就不在 DOM 里）；
+    //   2. 麦克风按钮 = 替你按一次它设置的快捷键（hold 模式则按下/松开各一次）。
+    // 结果：宿主那颗麦克风做的每一件事，在群聊面板里都是同一套代码在跑。
+
+    const VOICE_HOTKEY_KEY = 'dsh-voice-input:hotkey';
+    const VOICE_MODE_KEY = 'dsh-voice-input:mode';
+    const VOICE_CUSTOM_PREFIX = 'custom:';
+
+    function readVoiceSetting(key, fallback) {
+      try {
+        const raw = window.localStorage.getItem(key);
+        if (raw === null || raw === undefined) return fallback;
+        const value = JSON.parse(raw);
+        return value === null || value === undefined ? fallback : value;
+      } catch {
+        return fallback;
+      }
+    }
+
+    /** 宿主语音插件的触发键：'alt' / 'alt-space' / 'custom:ctrl+alt+j'。 */
+    function readVoiceHotkey() {
+      const value = readVoiceSetting(VOICE_HOTKEY_KEY, 'alt');
+      if (value === 'alt' || value === 'alt-space') return value;
+      if (typeof value === 'string' && value.indexOf(VOICE_CUSTOM_PREFIX) === 0) return value;
+      return 'alt';
+    }
+
+    /** 'tap'（按一下开、再按一下停）或 'hold'（按住说、松开转文字）。 */
+    function readVoiceMode() {
+      return readVoiceSetting(VOICE_MODE_KEY, 'tap') === 'hold' ? 'hold' : 'tap';
+    }
+
+    /** 人看的快捷键名字（"Alt" / "Alt+Space" / "Ctrl+Alt+J"），用在按钮提示里。 */
+    function voiceHotkeyLabel() {
+      const hotkey = readVoiceHotkey();
+      if (hotkey === 'alt') return 'Alt';
+      if (hotkey === 'alt-space') return 'Alt+Space';
+      return hotkey
+        .slice(VOICE_CUSTOM_PREFIX.length)
+        .split('+')
+        .map((part) => {
+          const token = part.trim();
+          if (token.length === 1) return token.toUpperCase();
+          return token.charAt(0).toUpperCase() + token.slice(1);
+        })
+        .join('+');
+    }
+
+    /** 热键字符串 → KeyboardEvent 初始化对象（插件端就是按 event.key 匹配的）。 */
+    function voiceKeySpec(hotkey) {
+      if (hotkey === 'alt') return { key: 'Alt', altKey: false, ctrlKey: false, shiftKey: false, metaKey: false };
+      const combo = hotkey.indexOf(VOICE_CUSTOM_PREFIX) === 0 ? hotkey.slice(VOICE_CUSTOM_PREFIX.length) : 'alt+space';
+      const spec = { key: '', altKey: false, ctrlKey: false, shiftKey: false, metaKey: false };
+      for (const part of combo.split('+')) {
+        const token = part.trim().toLowerCase();
+        if (!token) continue;
+        if (token === 'ctrl' || token === 'control') spec.ctrlKey = true;
+        else if (token === 'alt' || token === 'option') spec.altKey = true;
+        else if (token === 'shift') spec.shiftKey = true;
+        else if (token === 'meta' || token === 'cmd' || token === 'command' || token === 'super' || token === 'win') spec.metaKey = true;
+        else if (token === 'space') spec.key = ' ';
+        else if (token.length === 1) spec.key = token;
+        else spec.key = token.charAt(0).toUpperCase() + token.slice(1); // f8 -> F8
+      }
+      if (!spec.key) spec.key = ' ';
+      return spec;
+    }
+
+    /** 插件把录音/识别状态挂在 window 上（syncMicState），这边只读不写。 */
+    function voicePluginState() {
+      if (window.__voiceScribeBusy === true) return 'busy';
+      if (window.__voiceScribeRecording === true) return 'recording';
+      return 'idle';
+    }
+
+    /** 替用户按一次宿主语音快捷键。 */
+    function fireVoiceHotkey(type) {
+      const spec = voiceKeySpec(readVoiceHotkey());
+      window.dispatchEvent(new KeyboardEvent(type, Object.assign({}, spec, { bubbles: true, cancelable: true })));
+    }
+
+    // ------------------------------------------------ 小工具
+
+    function fmtTime(iso) {
+      if (!iso) return '';
+      const date = new Date(iso);
+      if (Number.isNaN(date.getTime())) return '';
+      const now = new Date();
+      const sameDay = date.toDateString() === now.toDateString();
+      const hh = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+      if (sameDay) return hh;
+      return `${date.getMonth() + 1}/${date.getDate()} ${hh}`;
+    }
+
+    function fmtAgo(iso) {
+      if (!iso) return '';
+      const diff = Date.now() - new Date(iso).getTime();
+      if (!Number.isFinite(diff) || diff < 0) return fmtTime(iso);
+      const minutes = Math.floor(diff / 60000);
+      if (minutes < 1) return '刚刚';
+      if (minutes < 60) return `${minutes} 分钟前`;
+      const hours = Math.floor(minutes / 60);
+      if (hours < 24) return `${hours} 小时前`;
+      return fmtTime(iso);
+    }
+
+    function initial(name) {
+      const text = String(name ?? '').trim();
+      if (!text) return '?';
+      return text.slice(0, 1).toUpperCase();
+    }
+
+    function errorText(error) {
+      return String(error?.message ?? error ?? '未知错误');
+    }
+
+    // ------------------------------------------------ 原子组件
+
+    function Button({ children, onClick, kind = 'ghost', disabled = false, title, style }) {
+      const base = {
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: '4px',
+        height: '26px',
+        padding: '0 10px',
+        border: `1px solid ${kind === 'primary' ? 'transparent' : T.border}`,
+        borderRadius: T.radiusSm,
+        background: kind === 'primary' ? T.btn : 'transparent',
+        color: kind === 'primary' ? T.brandFg : T.text2,
+        fontFamily: T.font,
+        fontSize: '12px',
+        lineHeight: '1',
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        opacity: disabled ? 0.5 : 1,
+        whiteSpace: 'nowrap',
+        transition: 'background-color .15s ease, color .15s ease',
+        ...style,
+      };
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: `${NS}-btn`,
+          onClick: disabled ? undefined : onClick,
+          disabled,
+          title: title ?? undefined,
+          style: base,
+          onMouseEnter: (event) => {
+            if (disabled) return;
+            if (kind === 'primary') event.currentTarget.style.background = T.btnHover;
+            else event.currentTarget.style.background = T.hover;
+          },
+          onMouseLeave: (event) => {
+            if (disabled) return;
+            event.currentTarget.style.background = kind === 'primary' ? T.btn : 'transparent';
+          },
+        },
+        children,
+      );
+    }
+
+    function Avatar({ name, size = 26, active = false, onClick, title }) {
+      return h(
+        'span',
+        {
+          onClick,
+          title,
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: `${size}px`,
+            height: `${size}px`,
+            flex: 'none',
+            borderRadius: '999px',
+            background: active
+              ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 22%, transparent)'
+              : 'var(--dsw-alias-bg-layer-3)',
+            color: active ? T.brand : T.text2,
+            border: `1px solid ${active ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, transparent)' : T.border}`,
+            fontSize: `${Math.max(10, Math.round(size * 0.42))}px`,
+            fontWeight: 600,
+            cursor: onClick ? 'pointer' : 'default',
+            userSelect: 'none',
+            lineHeight: '1',
+          },
+        },
+        initial(name),
+      );
+    }
+
+    function Field({ label, children, hint }) {
+      return h(
+        'label',
+        { style: { display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: T.text2 } },
+        h('span', { style: { fontWeight: 600 } }, label),
+        children,
+        hint ? h('span', { style: { color: T.text3, fontSize: '11px' } }, hint) : null,
+      );
+    }
+
+    const inputStyle = {
+      width: '100%',
+      boxSizing: 'border-box',
+      height: '30px',
+      padding: '0 10px',
+      border: `1px solid ${T.border}`,
+      borderRadius: T.radiusSm,
+      background: T.l1,
+      color: T.text,
+      fontFamily: T.font,
+      fontSize: '13px',
+      outline: 'none',
+    };
+
+    // ------------------------------------------------ 建群 / 成员弹窗
+
+    function GroupDialog({ bots, initial, onClose, onSubmit }) {
+      const [name, setName] = React.useState(initial?.name ?? '');
+      const [picked, setPicked] = React.useState(() => {
+        const map = {};
+        for (const id of initial?.memberIds ?? []) map[id] = true;
+        return map;
+      });
+      const [busy, setBusy] = React.useState(false);
+      const [error, setError] = React.useState('');
+
+      const toggle = (id) => setPicked((prev) => ({ ...prev, [id]: !prev[id] }));
+      const memberIds = bots.filter((bot) => picked[bot.id]).map((bot) => bot.id);
+
+      const submit = async () => {
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        try {
+          await onSubmit({ name: name.trim() || '新群', memberIds });
+        } catch (e) {
+          setError(errorText(e));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      return h(
+        'div',
+        {
+          className: `${NS}-overlay`,
+          onClick: (event) => {
+            if (event.target === event.currentTarget) onClose();
+          },
+          style: {
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'rgba(0,0,0,.32)',
+            fontFamily: T.font,
+          },
+        },
+        h(
+          'div',
+          {
+            style: {
+              width: '420px',
+              maxWidth: '92vw',
+              maxHeight: '80vh',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+              padding: '18px',
+              borderRadius: T.radiusLg,
+              background: T.bg,
+              border: `1px solid ${T.border}`,
+              boxShadow: T.shadow,
+              color: T.text,
+            },
+          },
+          h('div', { style: { fontSize: '14px', fontWeight: 600 } }, initial ? '群成员' : '新建群'),
+          h(Field, { label: '群名' }, h('input', {
+            style: inputStyle,
+            value: name,
+            placeholder: '例如：小说流水线',
+            onChange: (event) => setName(event.target.value),
+            autoFocus: true,
+          })),
+          h(
+            Field,
+            { label: `成员（已选 ${memberIds.length}）`, hint: '只能拉已经存在的 Bot；它们的信息来自 Bot 面板。' },
+            h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '4px',
+                  maxHeight: '34vh',
+                  overflowY: 'auto',
+                  padding: '4px',
+                  border: `1px solid ${T.border}`,
+                  borderRadius: T.radiusSm,
+                  background: T.l1,
+                },
+              },
+              bots.length === 0
+                ? h('div', { style: { padding: '10px', color: T.text3, fontSize: '12px' } }, '还没有 Bot。先去侧边栏的 Bot 面板建一个。')
+                : bots.map((bot) =>
+                    h(
+                      'button',
+                      {
+                        key: bot.id,
+                        type: 'button',
+                        onClick: () => toggle(bot.id),
+                        style: {
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '8px',
+                          width: '100%',
+                          padding: '6px 8px',
+                          border: 'none',
+                          borderRadius: T.radiusSm,
+                          background: picked[bot.id] ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent)' : 'transparent',
+                          color: T.text,
+                          fontFamily: T.font,
+                          fontSize: '12px',
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                        },
+                      },
+                      h(Avatar, { name: bot.name, size: 22, active: Boolean(picked[bot.id]) }),
+                      h(
+                        'span',
+                        { style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 } },
+                        h('span', { style: { fontWeight: 600 } }, bot.name),
+                        bot.role ? h('span', { style: { color: T.text3, fontSize: '11px' } }, bot.role) : null,
+                      ),
+                      h('span', { style: { marginLeft: 'auto', color: picked[bot.id] ? T.brand : T.text3 } }, picked[bot.id] ? '✓' : ''),
+                    ),
+                  ),
+            ),
+          ),
+          error ? h('div', { style: { color: T.err, fontSize: '12px' } }, error) : null,
+          h(
+            'div',
+            { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+            h(Button, { onClick: onClose, disabled: busy }, '取消'),
+            h(Button, { kind: 'primary', onClick: submit, disabled: busy }, busy ? '保存中…' : '保存'),
+          ),
+        ),
+      );
+    }
+
+    // ------------------------------------------------ 消息气泡
+
+    function MessageBubble({ message, members, onExpand }) {
+      const isUser = message.role === 'user';
+      const member = members.find((m) => m.id === message.botId);
+      const name = message.botName || member?.name || message.botId || 'Bot';
+      const [showReport, setShowReport] = useState(false);
+      if (message.role === 'system') {
+        return h('div', { style: { alignSelf: 'center', color: T.text3, fontSize: '11px', padding: '2px 0' } }, message.text);
+      }
+      return h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            gap: '8px',
+            flexDirection: isUser ? 'row-reverse' : 'row',
+            alignItems: 'flex-start',
+            maxWidth: '100%',
+          },
+        },
+        isUser ? null : h(Avatar, { name, size: 26 }),
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0, maxWidth: '78%', alignItems: isUser ? 'flex-end' : 'flex-start' } },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'baseline', gap: '6px', fontSize: '11px', color: T.text3 } },
+            h('span', { style: { fontWeight: 600, color: T.text2 } }, isUser ? '我' : name),
+            h('span', null, fmtTime(message.at)),
+          ),
+          h(
+            'div',
+            {
+              style: {
+                padding: '8px 11px',
+                borderRadius: T.radius,
+                borderTopRightRadius: isUser ? T.radiusSm : T.radius,
+                borderTopLeftRadius: isUser ? T.radius : T.radiusSm,
+                background: isUser ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent)' : T.l2,
+                border: `1px solid ${isUser ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 26%, transparent)' : T.border}`,
+                color: T.text,
+                fontSize: '13px',
+                lineHeight: '1.6',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                overflowWrap: 'anywhere',
+              },
+            },
+            message.pending ? h('span', { style: { color: T.text3 } }, '正在执行…') : message.text || '（空）',
+          ),
+          message.taskId && !message.pending
+            ? h(
+                'div',
+                { style: { fontSize: '11px', color: T.text3, display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => (message.report ? setShowReport((v) => !v) : onExpand?.(message.taskId)),
+                    style: {
+                      border: 'none',
+                      background: 'transparent',
+                      color: T.text3,
+                      cursor: 'pointer',
+                      padding: 0,
+                      fontSize: '11px',
+                      textDecoration: 'underline dotted',
+                      alignSelf: isUser ? 'flex-end' : 'flex-start',
+                    },
+                  },
+                  message.report ? (showReport ? '收起运行详情' : '运行详情') : '查看运行详情',
+                ),
+                showReport && message.report
+                  ? h(
+                      'pre',
+                      {
+                        style: {
+                          margin: 0,
+                          padding: '8px 10px',
+                          borderRadius: T.radiusSm,
+                          background: T.l1,
+                          border: `1px solid ${T.border}`,
+                          color: T.text2,
+                          fontFamily: 'var(--dsw-font-family-mono, monospace)',
+                          fontSize: '11px',
+                          lineHeight: '1.55',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-word',
+                          maxHeight: '260px',
+                          overflow: 'auto',
+                        },
+                      },
+                      message.report,
+                    )
+                  : null,
+              )
+            : null,
+        ),
+      );
+    }
+
+    // ------------------------------------------------ 主面板
+
+    function GroupChatPage() {
+      const [loading, setLoading] = React.useState(true);
+      const [groups, setGroups] = React.useState([]);
+      const [bots, setBots] = React.useState([]);
+      const [activeId, setActiveId] = React.useState(null);
+      const [detail, setDetail] = React.useState(null);
+      const [draft, setDraft] = React.useState('');
+      const [targets, setTargets] = React.useState({});
+      const [dryRun, setDryRun] = React.useState(false);
+      const [sending, setSending] = React.useState(false);
+      const [error, setError] = React.useState('');
+      const [dialog, setDialog] = React.useState(null);
+      const [voiceState, setVoiceState] = React.useState(() => voicePluginState());
+      // 派发成功后的一行确认（"已派发给 @A、@B"）：服务端回了谁被执行，就照实说，几秒后自己消失。
+      const [notice, setNotice] = React.useState(''); // idle | recording | busy
+      const voiceMode = readVoiceMode();
+      const draftRef = React.useRef(null);
+      const listRef = React.useRef(null);
+      const activeIdRef = React.useRef(null);
+      // 轮询回来的旧请求要用它比对，避免切群后把上一个群的数据写进来。
+      activeIdRef.current = activeId;
+
+      // 录音/识别状态由宿主语音插件维护，这里每 400ms 读一次，如实反映在按钮上。
+      React.useEffect(() => {
+        const timer = setInterval(() => setVoiceState(voicePluginState()), 400);
+        return () => clearInterval(timer);
+      }, []);
+
+      /** 把光标放回群聊输入框并落到末尾：识别结果会插在光标处。 */
+      const focusDraft = React.useCallback(() => {
+        const box = draftRef.current;
+        if (!box) return;
+        try {
+          box.focus();
+          const end = box.value.length;
+          box.setSelectionRange(end, end);
+        } catch {
+          // 拿不到 selection 就算了，插件写回时会自己 focus
+        }
+      }, []);
+
+      // tap：点一下 = 按一下快捷键，插件开录；再点一下 = 再按一下，插件停下并转文字。
+      const toggleVoice = React.useCallback(() => {
+        focusDraft();
+        fireVoiceHotkey('keydown');
+      }, [focusDraft]);
+
+      // hold：按下开录、松开转文字，和宿主里按住快捷键说话一致。
+      const holdVoiceStart = React.useCallback(() => {
+        focusDraft();
+        fireVoiceHotkey('keydown');
+      }, [focusDraft]);
+
+      const holdVoiceEnd = React.useCallback(() => {
+        fireVoiceHotkey('keyup');
+      }, []);
+
+      const refreshGroups = React.useCallback(async () => {
+        const list = await getGroups();
+        setGroups(list);
+        return list;
+      }, []);
+
+      const refreshDetail = React.useCallback(async (id) => {
+        if (!id) {
+          setDetail(null);
+          return null;
+        }
+        const next = await getState(id);
+        // 切群过程中旧请求可能晚到，丢掉它
+        if (activeIdRef.current !== id) return null;
+        setDetail(next);
+        return next;
+      }, []);
+
+      // 首次装载
+      React.useEffect(() => {
+        let cancelled = false;
+        (async () => {
+          try {
+            const [botList, groupList] = await Promise.all([getBots(), getGroups()]);
+            if (cancelled) return;
+            setBots(botList);
+            setGroups(groupList);
+            if (groupList.length > 0) setActiveId(groupList[0].id);
+          } catch (e) {
+            if (!cancelled) setError(errorText(e));
+          } finally {
+            if (!cancelled) setLoading(false);
+          }
+        })();
+        return () => {
+          cancelled = true;
+        };
+      }, []);
+
+      // 切群 → 载入详情，并把 @目标 重置为全员
+      React.useEffect(() => {
+        if (!activeId) {
+          setDetail(null);
+          return;
+        }
+        setDetail(null);
+        let cancelled = false;
+        (async () => {
+          try {
+            const next = await getState(activeId);
+            if (cancelled) return;
+            setDetail(next);
+            const map = {};
+            for (const id of next.group.memberIds) map[id] = true;
+            setTargets(map);
+          } catch (e) {
+            if (!cancelled) setError(errorText(e));
+          }
+        })();
+        return () => {
+          cancelled = true;
+        };
+      }, [activeId]);
+
+      // 轮询：有任务在跑就快一点，闲着就慢一点
+      React.useEffect(() => {
+        if (!activeId) return undefined;
+        let stopped = false;
+        let timer = null;
+        const tick = async () => {
+          if (stopped) return;
+          try {
+            const next = await refreshDetail(activeId);
+            const running = Boolean(
+              next && next.tasks && next.tasks.some((task) => task.status === 'running'),
+            );
+            if (next) await refreshGroups().catch(() => {});
+            timer = setTimeout(tick, running ? 1500 : 6000);
+          } catch {
+            timer = setTimeout(tick, 8000);
+          }
+        };
+        timer = setTimeout(tick, 1200);
+        return () => {
+          stopped = true;
+          if (timer) clearTimeout(timer);
+        };
+      }, [activeId, refreshDetail, refreshGroups]);
+
+      // 新消息自动滚到底
+      React.useEffect(() => {
+        const node = listRef.current;
+        if (!node) return;
+        node.scrollTop = node.scrollHeight;
+      }, [detail?.messages?.length, detail?.messages?.[detail.messages.length - 1]?.text]);
+
+      const members = detail?.members ?? [];
+      const messages = detail?.messages ?? [];
+      const runningCount = (detail?.tasks ?? []).filter((task) => task.status === 'running').length;
+      const selectedIds = members.filter((m) => targets[m.id]).map((m) => m.id);
+
+      const createGroup = async ({ name, memberIds }) => {
+        const group = await api('/group/create', { method: 'POST', body: { name, memberIds } });
+        setDialog(null);
+        await refreshGroups();
+        setActiveId(group.id);
+      };
+
+      const updateMembers = async ({ name, memberIds }) => {
+        await api('/group/update', { method: 'POST', body: { groupId: activeId, name, memberIds } });
+        setDialog(null);
+        await Promise.all([refreshGroups(), refreshDetail(activeId)]);
+      };
+
+      const send = async () => {
+        // 以 DOM 为准：语音插件可能刚把转写写进框里，state 镜像还没跟上。
+        const box = draftRef.current;
+        const text = ((box ? box.value : draft) || '').trim();
+        if (!text || sending || !activeId) return;
+        if (selectedIds.length === 0) {
+          setError('先选一个要 @ 的成员');
+          return;
+        }
+        setSending(true);
+        setError('');
+        try {
+          const payload = await api('/dispatch', {
+            method: 'POST',
+            body: { groupId: activeId, text, targetIds: selectedIds, dryRun },
+          });
+          if (box) box.value = '';
+          setDraft('');
+          const who = (payload?.targets ?? []).map((item) => `@${item.name}`);
+          const skipped = payload?.skipped ?? [];
+          const head = who.length > 0 ? `已派发给 ${who.join('、')}` : '已派发';
+          const tail = dryRun ? '（演习）' : '';
+          const miss = skipped.length > 0 ? `；没派出去：${skipped.map((item) => `${item.name}（${item.reason}）`).join('、')}` : '';
+          setNotice(`${head}${tail}${miss}`);
+          await Promise.all([refreshDetail(activeId), refreshGroups()]);
+        } catch (e) {
+          setError(errorText(e));
+        } finally {
+          setSending(false);
+        }
+      };
+
+      // 确认条 6 秒后自动收起，别一直挂在输入区上面。
+      React.useEffect(() => {
+        if (!notice) return undefined;
+        const timer = setTimeout(() => setNotice(''), 6000);
+        return () => clearTimeout(timer);
+      }, [notice]);
+
+      const clearGroup = async () => {
+        if (!activeId) return;
+        if (!window.confirm('清空这个群的全部消息和运行记录？（Bot 的文件不受影响）')) return;
+        try {
+          await api('/group/clear', { method: 'POST', body: { groupId: activeId } });
+          await refreshDetail(activeId);
+        } catch (e) {
+          setError(errorText(e));
+        }
+      };
+
+      const deleteGroup = async () => {
+        if (!activeId) return;
+        const current = groups.find((g) => g.id === activeId);
+        if (!window.confirm(`删除群「${current?.name ?? ''}」？（只是解散这个群，Bot 不会被删）`)) return;
+        try {
+          await api('/group/delete', { method: 'POST', body: { groupId: activeId } });
+          const list = await refreshGroups();
+          setActiveId(list.length > 0 ? list[0].id : null);
+        } catch (e) {
+          setError(errorText(e));
+        }
+      };
+
+      const expandTask = (taskId) => {
+        const task = (detail?.tasks ?? []).find((t) => t.id === taskId);
+        if (!task) return;
+        const parts = [
+          `Bot：${task.botName}`,
+          `状态：${task.status}${task.dryRun ? '（演习）' : ''}`,
+          `开始：${fmtTime(task.at)}`,
+          task.endedAt ? `结束：${fmtTime(task.endedAt)}` : '',
+          '',
+          task.error ? `错误：${task.error}` : '',
+          task.report ? task.report : '（没有记录）',
+        ].filter(Boolean);
+        window.alert(parts.join('\n'));
+      };
+
+      // ---------------- 渲染
+
+      const left = h(
+        'aside',
+        {
+          style: {
+            width: '216px',
+            flex: 'none',
+            display: 'flex',
+            flexDirection: 'column',
+            borderRight: `1px solid ${T.border}`,
+            background: T.bg,
+            minHeight: 0,
+          },
+        },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: '6px', padding: '10px 10px 8px' } },
+          h('span', { style: { fontSize: '12px', fontWeight: 700, color: T.text2, letterSpacing: '.02em' } }, '群聊'),
+          h('span', {
+            style: {
+              fontSize: '10px',
+              color: T.text3,
+              border: `1px solid ${T.border}`,
+              borderRadius: '999px',
+              padding: '0 5px',
+              lineHeight: '15px',
+            },
+          }, String(groups.length)),
+          h('span', { style: { marginLeft: 'auto' } }, h(Button, { onClick: () => setDialog({ mode: 'create' }), title: '新建群' }, '＋ 新建')),
+        ),
+        h(
+          'div',
+          { style: { flex: 1, overflowY: 'auto', padding: '0 6px 10px', display: 'flex', flexDirection: 'column', gap: '2px' } },
+          groups.length === 0
+            ? h('div', { style: { padding: '14px 8px', color: T.text3, fontSize: '12px', lineHeight: '1.7' } },
+                '还没有群。点「新建」，把你已经建好的 Bot 拉进来。')
+            : groups.map((group) => {
+                const active = group.id === activeId;
+                return h(
+                  'button',
+                  {
+                    key: group.id,
+                    type: 'button',
+                    onClick: () => setActiveId(group.id),
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '3px',
+                      width: '100%',
+                      padding: '7px 9px',
+                      border: 'none',
+                      borderRadius: T.radiusSm,
+                      background: active ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent)' : 'transparent',
+                      color: active ? T.text : T.text2,
+                      fontFamily: T.font,
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                    },
+                  },
+                  h(
+                    'span',
+                    { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: active ? 600 : 500 } },
+                    h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, group.name),
+                    group.running > 0
+                      ? h('span', { style: { marginLeft: 'auto', fontSize: '10px', color: T.brand } }, '运行中')
+                      : null,
+                  ),
+                  h(
+                    'span',
+                    { style: { display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', color: T.text3 } },
+                    h('span', null, `${group.memberIds.length} 位成员`),
+                    h('span', null, '·'),
+                    h('span', null, group.messageCount ? fmtAgo(group.lastMessageAt) : '空群'),
+                  ),
+                );
+              }),
+        ),
+      );
+
+      let right;
+      if (loading) {
+        right = h('div', { style: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: T.text3, fontSize: '12px' } }, '加载中…');
+      } else if (!activeId) {
+        right = h(
+          'div',
+          { style: { flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '10px', color: T.text3 } },
+          h('div', { style: { fontSize: '13px' } }, '还没有群'),
+          h(Button, { kind: 'primary', onClick: () => setDialog({ mode: 'create' }) }, '新建一个群'),
+        );
+      } else {
+        const current = groups.find((g) => g.id === activeId);
+        right = h(
+          'section',
+          { style: { flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, background: T.bg } },
+          // 头部
+          h(
+            'header',
+            { style: { display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 14px', borderBottom: `1px solid ${T.border}` } },
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 } },
+              h('div', { style: { fontSize: '14px', fontWeight: 600, color: T.text } }, current?.name ?? detail?.group?.name ?? '群'),
+              h('div', { style: { fontSize: '11px', color: T.text3 } },
+                `${members.length} 位成员${runningCount > 0 ? ` · ${runningCount} 个任务运行中` : ''}`),
+            ),
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: '3px', marginLeft: '8px', overflow: 'hidden' } },
+              members.slice(0, 8).map((member) =>
+                h(Avatar, { key: member.id, name: member.name, size: 22, title: member.role || member.name }),
+              ),
+              members.length > 8 ? h('span', { style: { fontSize: '11px', color: T.text3 } }, `+${members.length - 8}`) : null,
+            ),
+            h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '6px' } },
+              h(Button, { onClick: () => setDialog({ mode: 'members' }), title: '增减成员' }, '成员'),
+              h(Button, { onClick: clearGroup, title: '清空消息' }, '清空'),
+              h(Button, { onClick: deleteGroup, title: '解散这个群' }, '解散'),
+            ),
+          ),
+          // 消息区
+          h(
+            'div',
+            {
+              ref: listRef,
+              style: { flex: 1, overflowY: 'auto', padding: '14px', display: 'flex', flexDirection: 'column', gap: '12px', minHeight: 0 },
+            },
+            messages.length === 0
+              ? h(
+                  'div',
+                  { style: { margin: 'auto', maxWidth: '440px', textAlign: 'center', color: T.text3, fontSize: '12px', lineHeight: '1.8' } },
+                  h('div', { style: { fontSize: '13px', color: T.text2, marginBottom: '6px' } }, '在这里派活'),
+                  '写下要做什么，选中要 @ 的成员，点「派发」。被点名的 Bot 会真的执行一次任务，跑完把运行报告贴回群里。',
+                )
+              : messages.map((message) => h(MessageBubble, { key: message.id, message, members, onExpand: expandTask })),
+          ),
+          // 错误条
+          error
+            ? h(
+                'div',
+                { style: { padding: '6px 14px', fontSize: '12px', color: T.err, borderTop: `1px solid ${T.border}`, display: 'flex', gap: '8px', alignItems: 'center' } },
+                h('span', { style: { flex: 1 } }, error),
+                h(Button, { onClick: () => setError('') }, '知道了'),
+              )
+            : null,
+          // 输入区
+          h(
+            'footer',
+            { style: { borderTop: `1px solid ${T.border}`, padding: '10px 14px 12px', display: 'flex', flexDirection: 'column', gap: '8px' } },
+            notice
+              ? h(
+                  'div',
+                  {
+                    style: {
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: '6px',
+                      padding: '6px 8px',
+                      borderRadius: T.radiusSm,
+                      background: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent)',
+                      border: '1px solid color-mix(in srgb, var(--dsw-alias-state-success-primary) 35%, transparent)',
+                      color: 'var(--dsw-alias-state-success-primary)',
+                      fontSize: '11.5px',
+                      lineHeight: '1.5',
+                    },
+                  },
+                  h('span', { style: { flex: 1 } }, `✓ ${notice}`),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => setNotice(''),
+                      title: '收起',
+                      style: {
+                        appearance: 'none',
+                        background: 'transparent',
+                        border: 'none',
+                        padding: 0,
+                        color: 'inherit',
+                        fontFamily: T.font,
+                        fontSize: '11px',
+                        cursor: 'pointer',
+                        opacity: 0.7,
+                      },
+                    },
+                    '✕',
+                  ),
+                )
+              : null,
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+              h(
+                'span',
+                {
+                  style: {
+                    fontSize: '11px',
+                    color: selectedIds.length === 0 ? 'var(--dsw-alias-state-warn-primary)' : T.text2,
+                  },
+                },
+                // 把「选了几个」直接写出来：光看按钮颜色还不够确定，这里给个 2/3 的硬数字。
+                members.length === 0
+                  ? '派发给'
+                  : selectedIds.length === 0
+                    ? '派发给：还没选成员'
+                    : `派发给 ${selectedIds.length}/${members.length} 位`,
+              ),
+              members.length === 0
+                ? h('span', { style: { fontSize: '11px', color: T.err } }, '群里还没有成员，先点「成员」拉人进来')
+                : members.map((member) => {
+                    const on = Boolean(targets[member.id]);
+                    return h(
+                      'button',
+                      {
+                        key: member.id,
+                        type: 'button',
+                        'aria-pressed': on ? 'true' : 'false',
+                        onClick: () => setTargets((prev) => ({ ...prev, [member.id]: !prev[member.id] })),
+                        title: on
+                          ? `已选中：${member.role || member.name}（再点一下取消）`
+                          : `点一下选中 ${member.role || member.name}`,
+                        style: {
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          height: '24px',
+                          padding: '0 10px',
+                          borderRadius: '999px',
+                          // 选中态要安静：不填色、不白字、不发光 —— 只靠 ① 实线边 vs 虚线边
+                          // ② 正文色 vs 次要色 ③ ✓ 前缀 三处小差别，既看得清又不刺眼。
+                          border: on ? `1px solid ${T.border2}` : `1px dashed ${T.border}`,
+                          background: on ? T.l2 : 'transparent',
+                          color: on ? T.text : T.text3,
+                          fontFamily: T.font,
+                          fontSize: '11.5px',
+                          fontWeight: on ? 500 : 400,
+                          cursor: 'pointer',
+                          transition: 'background 120ms ease, color 120ms ease',
+                        },
+                      },
+                      on ? `✓ @${member.name}` : `@${member.name}`,
+                    );
+                  }),
+              members.length > 1
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => {
+                        const all = selectedIds.length === members.length;
+                        const next = {};
+                        if (!all) for (const member of members) next[member.id] = true;
+                        setTargets(next);
+                      },
+                      title: selectedIds.length === members.length ? '取消全部选中' : '把全群成员都选上',
+                      style: {
+                        appearance: 'none',
+                        background: 'transparent',
+                        border: 'none',
+                        padding: '0 2px',
+                        color: T.text3,
+                        fontFamily: T.font,
+                        fontSize: '11px',
+                        textDecoration: 'underline',
+                        textUnderlineOffset: '2px',
+                        cursor: 'pointer',
+                      },
+                    },
+                    selectedIds.length === members.length ? '清空选择' : '全选',
+                  )
+                : null,
+              h('span', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '4px' } },
+                h('label', { style: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: T.text3, cursor: 'pointer' } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: dryRun,
+                    onChange: (event) => setDryRun(event.target.checked),
+                    style: { margin: 0 },
+                  }),
+                  '演习',
+                ),
+              ),
+            ),
+            h(
+              'div',
+              {
+                // 宿主的语音插件按 [data-composer-card] 找"当前输入框"：面板开着时
+                // 这里就是那一格，它的热键守卫和转写写回都会落到下面这个 textarea 上。
+                'data-composer-card': 'true',
+                style: { display: 'flex', alignItems: 'flex-end', gap: '8px' },
+              },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: voiceMode === 'hold' ? undefined : toggleVoice,
+                  onMouseDown: voiceMode === 'hold' ? holdVoiceStart : undefined,
+                  onMouseUp: voiceMode === 'hold' ? holdVoiceEnd : undefined,
+                  onMouseLeave: voiceMode === 'hold' ? holdVoiceEnd : undefined,
+                  title:
+                    voiceState === 'idle'
+                      ? `语音输入：等同按 ${voiceHotkeyLabel()}（录音和识别都用 dsh-voice-scribe 自己的设置）`
+                      : `再按一次 ${voiceHotkeyLabel()} 结束并转成文字`,
+                  style: {
+                    height: '34px',
+                    minWidth: '34px',
+                    padding: voiceState === 'idle' ? '0' : '0 10px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    borderRadius: T.radiusSm,
+                    border: `1px solid ${voiceState === 'recording' ? 'var(--dsw-alias-state-error-primary)' : T.border}`,
+                    background: 'transparent',
+                    color: voiceState === 'recording' ? 'var(--dsw-alias-state-error-primary)' : T.text2,
+                    fontFamily: T.font,
+                    fontSize: '12px',
+                    lineHeight: '1',
+                    whiteSpace: 'nowrap',
+                    cursor: sending ? 'not-allowed' : 'pointer',
+                    opacity: sending ? 0.5 : 1,
+                  },
+                },
+                voiceState === 'recording' ? '● 录音中' : voiceState === 'busy' ? '识别中…' : '🎤',
+              ),
+              h('textarea', {
+                ref: draftRef,
+                // 非受控输入框：宿主语音插件（dsh-voice-scribe）是直接改 textarea.value
+                // 再派发 input 事件的。如果这里写成受控的 value={draft}，React 每次重渲染
+                // （轮询 1.5s/6s、录音状态变化）都会把 state 里的旧值写回 DOM，
+                // 语音刚写进来的文字就被覆盖掉了。所以 DOM 是唯一真相，draft 只做镜像。
+                onChange: (event) => setDraft(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault();
+                    void send();
+                  }
+                },
+                placeholder: '写下要派发的事；点成员名字选中（选中的会变蓝），Enter 发送',
+                rows: 3,
+                style: {
+                  flex: 1,
+                  resize: 'none',
+                  boxSizing: 'border-box',
+                  padding: '8px 10px',
+                  border: `1px solid ${T.border}`,
+                  borderRadius: T.radius,
+                  background: T.l1,
+                  color: T.text,
+                  fontFamily: T.font,
+                  fontSize: '13px',
+                  lineHeight: '1.55',
+                  outline: 'none',
+                },
+              }),
+              h(Button, {
+                kind: 'primary',
+                onClick: send,
+                disabled: sending || !draft.trim() || selectedIds.length === 0,
+                style: { height: '34px', padding: '0 16px' },
+                title: dryRun
+                  ? `演习：发给 ${selectedIds.length} 位成员，不会产生真实副作用`
+                  : `真实执行：发给 ${selectedIds.length} 位成员`,
+              }, sending
+                ? '派发中…'
+                : `${dryRun ? '演习' : '派发'}${selectedIds.length ? ` · ${selectedIds.length}` : ''}`),
+            ),
+          ),
+        );
+      }
+
+      return h(
+        'div',
+        {
+          className: NS,
+          style: {
+            display: 'flex',
+            height: '100%',
+            minHeight: 0,
+            fontFamily: T.font,
+            color: T.text,
+            background: T.bg,
+          },
+        },
+        left,
+        right,
+        dialog
+          ? h(GroupDialog, {
+              bots,
+              initial: dialog.mode === 'members'
+                ? { name: groups.find((g) => g.id === activeId)?.name ?? '', memberIds: members.map((m) => m.id) }
+                : null,
+              onClose: () => setDialog(null),
+              onSubmit: dialog.mode === 'members' ? updateMembers : createGroup,
+            })
+          : null,
+      );
+    }
+
+    // ------------------------------------------------ 侧边栏图标
+
+    function SidebarIcon({ size = 16 }) {
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true' },
+        h('path', {
+          d: 'M4 9.5A3.5 3.5 0 0 1 7.5 6h9A3.5 3.5 0 0 1 20 9.5v4a3.5 3.5 0 0 1-3.5 3.5H10l-3.6 2.7c-.4.3-.9 0-.9-.5V17A3.5 3.5 0 0 1 4 13.5z',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinejoin: 'round',
+        }),
+        h('circle', { cx: 9, cy: 11.5, r: 1.15, fill: 'currentColor' }),
+        h('circle', { cx: 13, cy: 11.5, r: 1.15, fill: 'currentColor' }),
+      );
+    }
+
+    // ------------------------------------------------ 注册
+
+    return {
+      inject: ['slots', 'layout'],
+      apply(ctx) {
+        try {
+          ctx.slots.inject('sidebar.panellist', () =>
+            ctx.slots.register(
+              {
+                name: 'sidebar.panellist',
+                id: NS,
+                order: 41,
+                label: () => '群聊',
+              },
+              (props) =>
+                h(
+                  'span',
+                  {
+                    title: '群聊',
+                    onClick: () => {
+                      try {
+                        ctx.layout?.selectPanel?.(NS);
+                      } catch {
+                        /* 旧宿主：点不动就靠宿主自己处理 */
+                      }
+                    },
+                    style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' },
+                  },
+                  h(SidebarIcon, { size: props?.size ?? 16 }),
+                ),
+            ),
+          );
+        } catch (e) {
+          ctx?.logger?.warn?.(`[bot-group-chat] 侧边栏入口注册失败: ${e?.message ?? e}`);
+        }
+
+        try {
+          ctx.slots.inject('main', () =>
+            ctx.slots.register({ name: 'main', key: NS }, () => {
+              try {
+                return h(GroupChatPage, null);
+              } catch (e) {
+                return h('div', { style: { padding: '16px', color: 'var(--dsw-alias-state-error-primary)', fontFamily: 'var(--dsw-font-family)', fontSize: '12px' } },
+                  `群聊面板渲染失败：${e?.message ?? e}`);
+              }
+            }),
+          );
+        } catch (e) {
+          ctx?.logger?.warn?.(`[bot-group-chat] 主面板注册失败: ${e?.message ?? e}`);
+        }
+      },
+    };
+  },
+});
