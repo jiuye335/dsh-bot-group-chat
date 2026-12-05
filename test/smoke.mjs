@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
-import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const root = path.dirname(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')));
@@ -70,11 +70,11 @@ await check('导出 name / inject / apply', () => {
   assert.deepEqual(host.inject, ['tools', 'webServer']);
   assert.equal(typeof host.apply, 'function');
 });
-await check('apply() 注册 9 条路由', () => {
+await check('apply() 注册 10 条路由', () => {
   host.apply(fakeCtx, { dataDir });
-  assert.equal(routes.length, 9, `实际 ${routes.length}`);
+  assert.equal(routes.length, 10, `实际 ${routes.length}`);
   const paths = routes.map((r) => r.path);
-  for (const wanted of ['/health', '/bots', '/groups', '/group/create', '/state', '/dispatch']) {
+  for (const wanted of ['/health', '/bots', '/groups', '/group/create', '/state', '/dispatch', '/cancel']) {
     assert.ok(paths.some((p) => p.endsWith(wanted)), `缺 ${wanted}`);
   }
 });
@@ -273,6 +273,89 @@ await check('流水线：一条消息串起全群，上一棒正文喂给下一�
   assert.ok(botMessages.every((message) => message.pending === undefined));
 });
 
+await check('改稿：第二轮派发带上「第 2 轮 · 改稿」和群里的意见', async () => {
+  const before = toolCalls.length;
+  const res = await callRoute('/dispatch', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/dispatch',
+    body: { groupId: testGroupId, text: '按大家意见改第二版', dryRun: true, pipeline: true, mode: 'revise' },
+  });
+  const payload = res.json();
+  assert.equal(payload.ok, true, JSON.stringify(payload));
+  assert.equal(payload.value.round, 2, '响应要标出这是第二轮');
+
+  let state = null;
+  for (let i = 0; i < 60; i += 1) {
+    state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${testGroupId}` })).json().value;
+    const stuck = state.tasks.some(
+      (task) => payload.value.taskIds.includes(task.id) && (task.status === 'running' || task.status === 'queued'),
+    );
+    if (!stuck) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const mine = state.tasks.filter((task) => payload.value.taskIds.includes(task.id));
+  assert.ok(mine.length === memberIds.length, '改稿轮也要每棒一条任务');
+  assert.ok(mine.every((task) => task.round === 2), '任务要记住这是第二轮');
+  assert.ok(mine.every((task) => task.status === 'done'), '改稿轮每一棒都要跑完');
+
+  const first = String(toolCalls.slice(before)[0]?.args?.task ?? '');
+  assert.ok(first.includes('【第 2 轮 · 改稿】'), '改稿提示没写进任务');
+  assert.ok(first.includes('整篇贴出来'), '没要求交完整第二稿');
+  assert.ok(first.includes('（假运行 '), '上一版和意见没进上下文');
+});
+
+await check('停止：运行中立刻变「已停止」，排队中的直接跳过', async () => {
+  const created = (
+    await callRoute('/group/create', {
+      method: 'POST',
+      url: '/_dsh-bot-group-chat/group/create',
+      body: { name: '冒烟停止群', memberIds },
+    })
+  ).json().value;
+  const groupId = created.id;
+
+  // 直接改盘上的群文件，造出「正在跑 + 排队中」的状态
+  const file = path.join(dataDir, 'groups', `${groupId}.json`);
+  const group = JSON.parse(await readFile(file, 'utf8'));
+  const at = new Date().toISOString();
+  group.tasks = [
+    { id: 't_cancel_running', botId: memberIds[0], botName: '甲', prompt: '跑一半', dryRun: true, status: 'running', at },
+    { id: 't_cancel_queued', botId: memberIds[1], botName: '乙', prompt: '还没开始', dryRun: true, status: 'queued', at },
+  ];
+  group.messages = [
+    { id: 'm_cancel_pending', role: 'bot', botId: memberIds[0], botName: '甲', taskId: 't_cancel_running', text: '', at, pending: true },
+  ];
+  await writeFile(file, JSON.stringify(group), 'utf8');
+
+  const res = await callRoute('/cancel', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/cancel',
+    body: { groupId },
+  });
+  const payload = res.json();
+  assert.equal(payload.ok, true, JSON.stringify(payload));
+  assert.equal(payload.value.marked, 1, '正在跑的那一棒要被标成已停止');
+  assert.equal(payload.value.skipped, 1, '排队中的那一棒要直接跳过');
+
+  const state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${groupId}` })).json().value;
+  const running = state.tasks.find((task) => task.id === 't_cancel_running');
+  const queued = state.tasks.find((task) => task.id === 't_cancel_queued');
+  assert.equal(running.status, 'cancelled');
+  assert.equal(running.error, '用户点了停止');
+  assert.equal(queued.status, 'skipped');
+  assert.ok(String(queued.error).includes('被停止'), '要说明为什么跳过');
+  const bubble = state.messages.find((message) => message.id === 'm_cancel_pending');
+  assert.equal(bubble.pending, undefined, '停止后气泡不能再挂「正在执行…」');
+  assert.equal(bubble.text, '（已停止）');
+
+  // 用完就删，别让这个群干扰后面「按 botId 反查群」的用例
+  await callRoute('/group/delete', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/delete',
+    body: { groupId },
+  });
+});
+
 await check('清空 → 解散（临时目录里的群真被删掉）', async () => {
   const cleared = (await callRoute('/group/clear', {
     method: 'POST',
@@ -423,6 +506,19 @@ await check('选中的成员看得清但不刺眼（实线边 + ✓ + 数字回�
   const host = await readFile(path.join(root, 'index.js'), 'utf8');
   assert.ok(host.includes('targets: dispatched'), '服务端要把真正执行的成员回给前端');
   assert.ok(host.includes('skipped'), '服务端要说明谁被跳过了');
+});
+
+await check('「改稿」「停止」两个按钮都在，且真的接了后端', async () => {
+  const src = await readFile(path.join(root, 'client.js'), 'utf8');
+  assert.ok(src.includes("api('/cancel'"), '停止要打 /cancel');
+  assert.ok(src.includes("'改稿'"), '要有改稿按钮');
+  assert.ok(src.includes("mode: 'revise'"), '改稿要按 revise 模式派发');
+  assert.ok(src.includes('停止 · ${runningCount}'), '运行中要能看见「停止 · N」');
+  assert.ok(src.includes('第 2 轮 · 改稿已开始'), '改稿要有确认条');
+  const host = await readFile(path.join(root, 'index.js'), 'utf8');
+  assert.ok(host.includes('${API_PREFIX}/cancel'), '服务端要有 /cancel 路由');
+  assert.ok(host.includes('【第 2 轮 · 改稿】'), '改稿提示要写进任务');
+  assert.ok(host.includes('async function cancelGroup('), '服务端要有 cancelGroup');
 });
 
 await check('客户端用到的 ref 都声明了（少一个就是白屏）', async () => {
