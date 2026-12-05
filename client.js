@@ -796,6 +796,47 @@ window.__ModuleLoader__.load({
         }
       };
 
+      // 停止：把这一批还没跑完的棒停掉（当前那一棒背后的模型调用会跑完，但后面的不再开始）
+      const stopAll = async () => {
+        if (!activeId || runningCount === 0) return;
+        if (!window.confirm('停止这个群里正在跑的流水线？\n\n当前这一棒背后的模型调用还会跑完，但后面的棒不会再开始，也不会再往群里写。')) return;
+        try {
+          const payload = await api('/cancel', { method: 'POST', body: { groupId: activeId } });
+          setNotice(`已停止：${payload?.marked ?? 0} 个运行中的任务被取消，${payload?.skipped ?? 0} 个排队任务跳过`);
+          await refreshDetail(activeId);
+        } catch (e) {
+          setError(errorText(e));
+        }
+      };
+
+      // 改稿：第二轮。让选中的成员先读群里的意见，再交出完整第二稿 —— 不是从头再跑一遍。
+      const sendRevise = async () => {
+        const box = draftRef.current;
+        const text = ((box ? box.value : draft) || '').trim() || '按群里各家的意见改第二版，改完把完整正文发进群';
+        if (sending || !activeId) return;
+        if (selectedIds.length === 0) {
+          setError('先选中要改稿的成员（比如 主编 → 码字）');
+          return;
+        }
+        setSending(true);
+        setError('');
+        try {
+          const payload = await api('/dispatch', {
+            method: 'POST',
+            body: { groupId: activeId, text, targetIds: selectedIds, dryRun, pipeline: true, mode: 'revise' },
+          });
+          if (box) box.value = '';
+          setDraft('');
+          const who = (payload?.targets ?? []).map((item) => `@${item.name}`);
+          setNotice(`第 2 轮 · 改稿已开始（${who.join(' → ')}）${dryRun ? '（演习）' : ''}`);
+          await Promise.all([refreshDetail(activeId), refreshGroups()]);
+        } catch (e) {
+          setError(errorText(e));
+        } finally {
+          setSending(false);
+        }
+      };
+
       // 确认条 6 秒后自动收起，别一直挂在输入区上面。
       React.useEffect(() => {
         if (!notice) return undefined;
@@ -1225,6 +1266,27 @@ window.__ModuleLoader__.load({
                 : pipeline
                   ? `${dryRun ? '演习流水线' : '流水线'} · ${members.length}`
                   : `${dryRun ? '演习' : '派发'}${selectedIds.length ? ` · ${selectedIds.length}` : ''}`),
+              h(Button, {
+                onClick: sendRevise,
+                disabled: sending || selectedIds.length === 0,
+                style: { height: '34px', padding: '0 12px' },
+                title:
+                  selectedIds.length === 0
+                    ? '改稿：先选中成员（比如 主编 → 码字），再点这里'
+                    : `第 2 轮：让选中的 ${selectedIds.length} 位先读群里的意见，再交出完整第二稿`,
+              }, '改稿'),
+              runningCount > 0
+                ? h(Button, {
+                    onClick: stopAll,
+                    style: {
+                      height: '34px',
+                      padding: '0 12px',
+                      color: 'var(--dsw-alias-state-error-primary)',
+                      borderColor: 'var(--dsw-alias-state-error-primary)',
+                    },
+                    title: '停止这个群正在跑的流水线：当前这一棒会跑完，但后面的棒不会再开始',
+                  }, `停止 · ${runningCount}`)
+                : null,
             ),
           ),
         );
