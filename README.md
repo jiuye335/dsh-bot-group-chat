@@ -68,6 +68,30 @@ Bot 面板是「一个 Bot 一个工作台」。真实的工作往往是几个�
 | 但后面不会再开始 | 流水线循环看到「已停止」就直接 return，剩下的棒一个都不会启动 |
 | 那一轮跑完后 | 结果被丢掉，不会写进群；想继续就重新点「派发」（同一个人会排队等它跑完，`RoutineRunner` 有 bot 级锁） |
 
+## 群进度卡：替 Bot 省掉「重读几万字」
+
+一条消息派出六棒，如果每棒都带「最近 8 条 × 2000 字」的原始记录，同一段历史要被喂进六个模型调用里，
+钱和时间都花在重复读上。所以每个群有一张**进度卡**：
+
+| 段 | 写什么 | 谁写 |
+| --- | --- | --- |
+| 设定要点 `setting` | 人物、世界观、禁忌（改起来代价最大的那几条） | 设定库 / 主编，或作者手填 |
+| 大纲进度 `outline` | 已经写到哪、下一章要发生什么 | 大纲 / 主编 |
+| 已完成章节 `chapters` | 一行一章：`第 3 章 雨夜 3200 字 已定稿` | 码字 |
+| 待改要点 `toFix` | 编辑 / 校对 / 读者汇总出来还没改的 | 编辑 / 校对 / 读者 |
+
+机制：
+
+- 卡里**任意一段有内容**时，任务提示只带「卡 + 最近 3 条群消息」；卡是空的就退回原来的「最近 8 条」。
+- Bot 用 `group_note` 改卡（只改它传的那段，别的段不动；`append: true` 是追加，适合 `chapters`）。
+- 人也能改：面板顶部那条「进度卡」→ 展开看四段 → 「改卡」手填。
+- 卡是**要点**不是全文（单段上限 700 字）。要看原文仍然 `group_read`，或者直接读群里那条消息。
+
+> Bot 本来就没有 billion-context 那类上下文压缩：它挂的是 agent preset 那一层（关原生 compaction、
+> 注入 `biliBasicCompactionPolicy`），而 `dsh-bot` 的 `RoutineRunner` 自己搭消息数组直调 `ctx.llm.stream`，
+> 不走 preset。好在 Bot 的上下文本来就小（`MAX_TOOL_ROUNDS = 8`、每次工具结果截到约 1500 字），
+> 真正吃上下文的是「派发时拼的那段历史」—— 进度卡压的就是这一段。
+
 ## 语音输入：直接用宿主那一套
 
 群聊面板**不自己录音、也不自己调 ASR** —— 麦克风按钮只是替你按一次 **`dsh-voice-scribe`**
@@ -131,8 +155,10 @@ Bot 要能用这两个工具，得在它的 `identity.json` 里放行（`capabil
 - `GET /bots` — 可拉进群的 Bot
 - `GET /groups`、`GET /state?id=` — 群列表 / 单个群的完整状态
 - `POST /group/create|update|delete|clear`
-- `POST /dispatch` — `{ groupId, text, targetIds?, dryRun? }`，立刻返回 `{ taskIds, targets, skipped }`
+- `POST /group/card` — `{ groupId, card: { setting?, outline?, chapters?, toFix? } }`，只改传进来的段
+- `POST /dispatch` — `{ groupId, text, targetIds?, dryRun?, pipeline?, mode? }`，立刻返回 `{ taskIds, targets, skipped, pipeline, round }`
   （`targets` = 真正被派到的成员，`skipped` = 点了名却没派出去的成员和原因），执行在后台
+- `POST /cancel` — `{ groupId }`，把运行中的标「已停止」、排队中的标「跳过」
 
 ## 开发
 
