@@ -194,6 +194,12 @@ window.__ModuleLoader__.load({
       return fmtTime(iso);
     }
 
+    /** 长文本截断（进度卡摘要、徽标这类地方用）。 */
+    function clampText(value, max) {
+      const text = String(value ?? '').trim();
+      return text.length > max ? `${text.slice(0, max)}…` : text;
+    }
+
     function initial(name) {
       const text = String(name ?? '').trim();
       if (!text) return '?';
@@ -303,6 +309,170 @@ window.__ModuleLoader__.load({
       fontSize: '13px',
       outline: 'none',
     };
+
+    // ------------------------------------------------ 组群进度卡
+
+    const CARD_SECTIONS = [
+      { key: 'setting', label: '设定要点', hint: '人物、世界观、禁忌（这几条改起来代价最大）' },
+      { key: 'outline', label: '大纲进度', hint: '已经写到哪、下一章要发生什么' },
+      { key: 'chapters', label: '已完成章节', hint: '一行一章：第 3 章 雨夜 3200 字 已定稿' },
+      { key: 'toFix', label: '待改要点', hint: '编辑 / 校对 / 读者汇总出来还没改的' },
+    ];
+
+    const cardText = (card, key) => String((card && card[key]) || '').trim();
+
+    /** 顶部那条进度卡：收起时只有一行，展开看四段。 */
+    function CardStrip({ card, onEdit }) {
+      const [open, setOpen] = React.useState(false);
+      const filled = CARD_SECTIONS.filter((section) => cardText(card, section.key));
+      const stamp = card?.updatedAt ? ` · ${card.updatedBy || '作者'} ${fmtAgo(card.updatedAt)}更新` : '';
+      return h(
+        'div',
+        { style: { borderBottom: `1px solid ${T.border}`, background: T.l1, padding: '6px 14px' } },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => setOpen((prev) => !prev),
+              style: {
+                border: 'none',
+                background: 'transparent',
+                padding: 0,
+                cursor: 'pointer',
+                color: T.text3,
+                fontSize: '11px',
+                fontFamily: T.font,
+                display: 'flex',
+                alignItems: 'center',
+                gap: '5px',
+              },
+              title: '这张卡是 Bot 每次派发时读的「压缩版上下文」',
+            },
+            h('span', null, open ? '▾' : '▸'),
+            h('span', null, `进度卡 ${filled.length ? `（${filled.length}/4 段）` : '（空）'}${stamp}`),
+          ),
+          h(
+            'span',
+            { style: { fontSize: '11px', color: T.text3, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+            filled.length
+              ? filled.map((section) => `${section.label}：${clampText(cardText(card, section.key).replace(/\s+/g, ' '), 28)}`).join('  ·  ')
+              : '填了这张卡，Bot 就不用每次重读几万字聊天记录',
+          ),
+          h(Button, { onClick: onEdit, title: '手动改进度卡' }, filled.length ? '改卡' : '填卡'),
+        ),
+        open
+          ? h(
+              'div',
+              { style: { marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '10px' } },
+              filled.length === 0
+                ? h('div', { style: { fontSize: '12px', color: T.text3 } }, '还没有内容。点「填卡」或者让 Bot 用 group_note 写。')
+                : filled.map((section) =>
+                    h(
+                      'div',
+                      { key: section.key, style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+                      h('div', { style: { fontSize: '11px', fontWeight: 600, color: T.text2 } }, section.label),
+                      h(
+                        'div',
+                        { style: { fontSize: '12px', color: T.text2, whiteSpace: 'pre-wrap', lineHeight: '1.6' } },
+                        clampText(cardText(card, section.key), 700),
+                      ),
+                    ),
+                  ),
+            )
+          : null,
+      );
+    }
+
+    /** 手动编辑进度卡。 */
+    function CardDialog({ group, card, onClose, onSubmit }) {
+      const [draft, setDraft] = React.useState(() => {
+        const seed = {};
+        for (const section of CARD_SECTIONS) seed[section.key] = cardText(card, section.key);
+        return seed;
+      });
+      const [busy, setBusy] = React.useState(false);
+      const [error, setError] = React.useState('');
+      const sectionStyle = { ...inputStyle, height: 'auto', minHeight: '58px', padding: '7px 10px', lineHeight: '1.6', resize: 'vertical' };
+      const submit = async () => {
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        try {
+          await onSubmit({ card: draft });
+        } catch (e) {
+          setError(errorText(e));
+        } finally {
+          setBusy(false);
+        }
+      };
+      return h(
+        'div',
+        {
+          className: `${NS}-overlay`,
+          onClick: (event) => {
+            if (event.target === event.currentTarget) onClose();
+          },
+          style: {
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'rgba(0,0,0,.32)',
+            fontFamily: T.font,
+          },
+        },
+        h(
+          'div',
+          {
+            style: {
+              width: '560px',
+              maxWidth: '94vw',
+              maxHeight: '86vh',
+              overflowY: 'auto',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px',
+              padding: '18px',
+              borderRadius: T.radiusLg,
+              background: T.bg,
+              border: `1px solid ${T.border}`,
+              boxShadow: T.shadow,
+              color: T.text,
+            },
+          },
+          h('div', { style: { fontSize: '14px', fontWeight: 600 } }, `进度卡 · ${group?.name ?? '群'}`),
+          h(
+            'div',
+            { style: { fontSize: '11px', color: T.text3, lineHeight: '1.7' } },
+            '这张卡会替掉「最近 8 条聊天记录」，每次派发只带卡 + 最近 3 条。写要点就行，细节留给 group_read。',
+          ),
+          CARD_SECTIONS.map((section) =>
+            h(
+              Field,
+              { key: section.key, label: section.label, hint: section.hint },
+              h('textarea', {
+                style: sectionStyle,
+                value: draft[section.key],
+                placeholder: section.hint,
+                onChange: (event) => setDraft((prev) => ({ ...prev, [section.key]: event.target.value })),
+              }),
+            ),
+          ),
+          error ? h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' } }, error) : null,
+          h(
+            'div',
+            { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '2px' } },
+            h(Button, { onClick: onClose, disabled: busy }, '取消'),
+            h(Button, { kind: 'primary', onClick: submit, disabled: busy }, busy ? '保存中…' : '保存'),
+          ),
+        ),
+      );
+    }
 
     // ------------------------------------------------ 建群 / 成员弹窗
 
@@ -868,6 +1038,15 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const saveCard = async ({ card }) => {
+        if (!activeId) return;
+        const payload = await api('/group/card', { method: 'POST', body: { groupId: activeId, card } });
+        setDialog(null);
+        setNotice(`进度卡已保存（${CARD_SECTIONS.filter((section) => String(card[section.key] ?? '').trim()).length}/4 段）`);
+        await refreshDetail(activeId);
+        return payload;
+      };
+
       const expandTask = (taskId) => {
         const task = (detail?.tasks ?? []).find((t) => t.id === taskId);
         if (!task) return;
@@ -1001,6 +1180,8 @@ window.__ModuleLoader__.load({
               h(Button, { onClick: deleteGroup, title: '解散这个群' }, '解散'),
             ),
           ),
+          // 进度卡：Bot 的「压缩版上下文」，人也能改
+          h(CardStrip, { card: detail?.group?.card, onEdit: () => setDialog({ mode: 'card' }) }),
           // 消息区
           h(
             'div',
@@ -1308,14 +1489,21 @@ window.__ModuleLoader__.load({
         left,
         right,
         dialog
-          ? h(GroupDialog, {
-              bots,
-              initial: dialog.mode === 'members'
-                ? { name: groups.find((g) => g.id === activeId)?.name ?? '', memberIds: members.map((m) => m.id) }
-                : null,
-              onClose: () => setDialog(null),
-              onSubmit: dialog.mode === 'members' ? updateMembers : createGroup,
-            })
+          ? dialog.mode === 'card'
+            ? h(CardDialog, {
+                group: current,
+                card: detail?.group?.card,
+                onClose: () => setDialog(null),
+                onSubmit: saveCard,
+              })
+            : h(GroupDialog, {
+                bots,
+                initial: dialog.mode === 'members'
+                  ? { name: groups.find((g) => g.id === activeId)?.name ?? '', memberIds: members.map((m) => m.id) }
+                  : null,
+                onClose: () => setDialog(null),
+                onSubmit: dialog.mode === 'members' ? updateMembers : createGroup,
+              })
           : null,
       );
     }
