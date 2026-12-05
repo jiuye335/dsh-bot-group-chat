@@ -197,9 +197,10 @@ function normalizeTask(raw) {
     botName: str(raw.botName),
     prompt: str(raw.prompt),
     dryRun: raw.dryRun !== false,
-    // queued = 流水线里还没轮到的棒；skipped = 前面某一棒失败后被放弃的
-    status: ['queued', 'skipped', 'done', 'failed'].includes(raw.status) ? raw.status : 'running',
+    // queued = 流水线里还没轮到的棒；skipped = 前面某一棒失败/被停止后放弃的；cancelled = 用户点了停止
+    status: ['queued', 'skipped', 'done', 'failed', 'cancelled'].includes(raw.status) ? raw.status : 'running',
     at: str(raw.at, nowIso()),
+    ...(raw.round === 2 ? { round: 2 } : {}),
     ...(typeof raw.endedAt === 'string' ? { endedAt: raw.endedAt } : {}),
     ...(typeof raw.report === 'string' ? { report: raw.report } : {}),
     ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
@@ -514,7 +515,7 @@ function renderContext(group, members) {
 }
 
 /** 把一条群消息 + 群上下文拼成该 Bot 的任务描述。 */
-function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames, stage }) {
+function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames, stage, round }) {
   const roster = members.map((m) => `· ${m.name}${m.missing ? '（已不存在）' : m.role ? ` — ${m.role}` : ''}`).join('\n');
   const history = renderContext(group, members);
   const selfId = str(botId) || str(bot?.id);
@@ -531,6 +532,17 @@ function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames
     `- group_post：参数 text 放完整内容（正文/大纲/审稿意见直接贴，最多 2 万字），会自动发进群并署名你；`,
     `- group_read：想看群里前面谁写了什么就用它（默认最近 20 条）。`,
     `- 你派活给下游时，能在 task 里把上游正文贴过去就贴过去；贴不下就在 task 里写明「先用 group_read 看群里的最新正文」。`,
+    round === 2
+      ? [
+          ``,
+          `【第 2 轮 · 改稿】群里已经有第一版和各家的意见，这一轮不是推倒重写：`,
+          `- 先把群记录读一遍：第一版正文是谁写的、编辑/校对/读者给了什么意见、你自己上一稿长什么样；`,
+          `- 挑出真正要改的点，按「跟大纲不一致 > 读起来像 AI > 错别字」排优先级，别为了改而改；`,
+          `- 该出正文的，就交出完整的第二稿：整篇贴出来（不要只给「改了什么」的说明），末尾附三行以内的关键改动清单；`,
+          `- 该给意见的，就把建议落到具体句子，别只说「可以更好」；`,
+          `- 已经拍板通过的段落不要动，改稿要能看出和第一版哪里不同。`,
+        ].join('\n')
+      : '',
     stage
       ? [
           ``,
@@ -559,7 +571,7 @@ function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames
 /**
  * 派发：立刻落库并返回，真正的执行在后台跑，跑完回填成群里的一条发言。
  */
-async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline }) {
+async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode }) {
   // 派发正文的上限就按"一整章小说"来：正常章节 3000–10000 字，给到 2 万字足够，
   // 再长也不该在派发这一步被悄悄截断（截断会让 bot 拿到半截原文还照写）。
   const prompt = clampText(text, 20000);
@@ -581,6 +593,9 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline }) {
 
   // 流水线：一条消息、一串成员，按群成员顺序接力跑完，中途不需要用户再点头。
   const pipelineMode = pipeline === true;
+  // 改稿：第二轮，让成员读群里的意见后重做，而不是从零再跑一遍。
+  const reviseMode = mode === 'revise';
+  const round = reviseMode ? 2 : 1;
 
   const userMessage = normalizeMessage({ id: makeId('m_'), role: 'user', text: prompt, at: nowIso() });
   const tasks = [];
@@ -598,6 +613,7 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline }) {
       status: pipelineMode ? 'queued' : 'running',
       at: nowIso(),
       bootId: BOOT_ID,
+      ...(round === 2 ? { round: 2 } : {}),
     });
     tasks.push(task);
     // 流水线里气泡不预先建：轮到哪一棒才挂「正在执行…」，否则下面几棒会一起闪
@@ -628,8 +644,8 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline }) {
   });
 
   // 后台执行：不阻塞 HTTP 响应
-  if (pipelineMode) void runPipeline(ctx, { groupId, group: fresh, members, tasks, prompt });
-  else void runAll(ctx, { groupId, group: fresh, members, tasks, prompt });
+  if (pipelineMode) void runPipeline(ctx, { groupId, group: fresh, members, tasks, prompt, round });
+  else void runAll(ctx, { groupId, group: fresh, members, tasks, prompt, round });
 
   // 把「到底派给了谁、谁被跳过了」原样回给前端：选中了却没人执行时，面板要能说清原因。
   const requested = Array.isArray(targetIds) && targetIds.length > 0 ? targetIds : group.memberIds;
@@ -643,14 +659,124 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline }) {
       reason: group.memberIds.includes(id) ? '这个 Bot 已经不存在了' : '不在群成员里',
     }));
 
-  return { messageId: userMessage.id, taskIds: tasks.map((t) => t.id), targets: dispatched, skipped, pipeline: pipelineMode };
+  return { messageId: userMessage.id, taskIds: tasks.map((t) => t.id), targets: dispatched, skipped, pipeline: pipelineMode, round };
+}
+
+// ---------------------------------------------------------------- 中断
+
+/**
+ * 正在跑的那一棒。
+ *
+ * 先说清一件事：Bot 插件没有对外暴露取消接口，模型那一轮一旦发出去，外面掐不断
+ * （llm.stream 的 signal 只活在它自己内部）。所以「停止」做的是：立刻把这一棒标成
+ * 已停止、丢掉它的回填结果、后面的棒一个都不再启动。那一轮自己会跑完（费用照计），
+ * 但从用户的角度，事情已经停住了。
+ */
+const activeRuns = new Map();
+const CANCELLED = Symbol('cancelled');
+
+function beginRun(groupId, taskId) {
+  const key = `${groupId}|${taskId}`;
+  let stop;
+  const done = new Promise((resolve) => {
+    stop = resolve;
+  });
+  const run = {
+    cancelled: false,
+    done,
+    stop: () => {
+      run.cancelled = true;
+      stop(CANCELLED);
+    },
+  };
+  activeRuns.set(key, run);
+  return { key, run };
+}
+
+function endRun(key) {
+  activeRuns.delete(key);
+}
+
+/** 把某个群里正在跑的棒全部叫停。 */
+function requestCancel(groupId) {
+  const stopped = [];
+  for (const [key, run] of activeRuns) {
+    const sep = key.lastIndexOf('|');
+    if (key.slice(0, sep) !== groupId) continue;
+    run.stop();
+    stopped.push(key.slice(sep + 1));
+  }
+  return stopped;
+}
+
+/**
+ * 面板上点「停止」：立刻改库（运行中 → 已停止、排队中 → 跳过），并叫停后台循环。
+ * 这样即使那一轮模型还在跑，界面也马上停住，不会再往群里写东西。
+ */
+async function cancelGroup(groupId) {
+  const stopped = requestCancel(groupId);
+  const out = await writeGroup(groupId, (g) => {
+    let marked = 0;
+    let skipped = 0;
+    for (const task of g.tasks) {
+      if (task.status === 'running') {
+        task.status = 'cancelled';
+        task.endedAt = nowIso();
+        task.error = '用户点了停止';
+        marked += 1;
+      }
+    }
+    for (const task of g.tasks) {
+      if (task.status !== 'queued') continue;
+      task.status = 'skipped';
+      task.error = '前面的棒被停止，这一棒没有开始';
+      task.endedAt = nowIso();
+      skipped += 1;
+    }
+    for (const message of g.messages) {
+      if (!message.pending) continue;
+      delete message.pending;
+      if (!message.text) message.text = '（已停止）';
+    }
+    return { marked, skipped };
+  });
+  return { stopped: stopped.length, ...out };
+}
+
+/**
+ * 跑一棒，可被「停止」打断。
+ * 打断后不再等它，也不再往群里写它 -- 这一轮的结果直接丢掉。
+ */
+async function runStage(ctx, { groupId, task, taskText, dryRun }) {
+  const { key, run } = beginRun(groupId, task.id);
+  try {
+    const work = runBotTask(ctx, { botId: task.botId, task: taskText, dryRun }).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    const outcome = await Promise.race([work, run.done]);
+    if (outcome === CANCELLED || run.cancelled) return { cancelled: true };
+    if (outcome.error) {
+      const message = String(outcome.error?.message ?? outcome.error);
+      return { cancelled: false, error: message, report: `⚠️ 执行失败：${message}`, reply: '', nested: [] };
+    }
+    let report = resultToText(outcome.value);
+    if (!report) report = '（运行结束，但没有输出）';
+    return {
+      cancelled: false,
+      report,
+      reply: await readRunReply(report),
+      nested: await readNestedDispatches(extractRunId(report)),
+    };
+  } finally {
+    endRun(key);
+  }
 }
 
 /**
  * 管理型 Bot 在自己那一轮里派出去的下游 run，正文要补进群。
  * 不补的话，读者只看到主编一句「已安排」，正文永远不露面。
- */
-function mirrorNested(g, nested, task, nameOf) {
+ */function mirrorNested(g, nested, task, nameOf) {
   for (const item of nested) {
     const nestedTaskId = `nested:${item.runId}`;
     if (g.messages.some((m) => m.taskId === nestedTaskId)) continue;
@@ -688,7 +814,7 @@ function mirrorNested(g, nested, task, nameOf) {
   }
 }
 
-async function runAll(ctx, { groupId, group, members, tasks, prompt }) {
+async function runAll(ctx, { groupId, group, members, tasks, prompt, round }) {
   // 把「这一批还点名了谁」也写进任务提示：流水线里下一棒的 Bot 才知道上一步是谁在写。
   const targetNames = tasks.map((task) => task.botName);
   // 下游 Bot 可能不在群里（主编临时派的），名字从这里补
@@ -706,28 +832,17 @@ async function runAll(ctx, { groupId, group, members, tasks, prompt }) {
         text: prompt,
         dryRun: task.dryRun,
         targetNames,
+        round,
       });
-      let report = '';
-      let reply = '';
-      let error = '';
-      let nested = [];
-      try {
-        const raw = await runBotTask(ctx, { botId: task.botId, task: taskText, dryRun: task.dryRun });
-        report = resultToText(raw);
-        if (!report) report = '（运行结束，但没有输出）';
-        reply = await readRunReply(report);
-        // 管理型 Bot 会在自己这一轮里再派活给下游（bot_run 套 bot_run）：
-        // 那些 run 的正文必须补进群，否则读者只看到主编一句「已安排」，正文永远不露面。
-        nested = await readNestedDispatches(extractRunId(report));
-      } catch (e) {
-        error = String(e?.message ?? e);
-        report = `⚠️ 执行失败：${error}`;
-      }
+      // 管理型 Bot 会在自己这一轮里再派活给下游（bot_run 套 bot_run）：
+      // 那些 run 的正文必须补进群，否则读者只看到主编一句「已安排」，正文永远不露面。
+      const outcome = await runStage(ctx, { groupId, task, taskText, dryRun: task.dryRun });
+      const { cancelled, error = '', report = '', reply = '', nested = [] } = outcome;
       try {
         await writeGroup(groupId, (g) => {
           const stored = g.tasks.find((t) => t.id === task.id);
-          if (stored) {
-            stored.status = error ? 'failed' : 'done';
+          if (stored && stored.status !== 'cancelled') {
+            stored.status = cancelled ? 'cancelled' : error ? 'failed' : 'done';
             stored.endedAt = nowIso();
             if (error) stored.error = error;
             else stored.report = report;
@@ -735,13 +850,13 @@ async function runAll(ctx, { groupId, group, members, tasks, prompt }) {
           const message = g.messages.find((m) => m.taskId === task.id);
           if (message) {
             // 气泡主体放回答正文；执行报告收进「运行详情」里，别把群刷满
-            message.text = reply || report;
-            if (reply && report) message.report = report;
+            message.text = cancelled ? '（已停止）' : reply || report;
+            if (!cancelled && reply && report) message.report = report;
             else delete message.report;
             delete message.pending;
           }
           // 把下游那几轮补成群消息：显示成「码字」自己说的话，带上是谁派的
-          mirrorNested(g, nested, task, nameOf);
+          if (!cancelled) mirrorNested(g, nested, task, nameOf);
         });
       } catch (e) {
         ctx?.logger?.error?.(`[bot-group-chat] 回填失败: ${e?.message ?? e}`);
@@ -754,7 +869,7 @@ async function runAll(ctx, { groupId, group, members, tasks, prompt }) {
  * 流水线：一条消息、一串成员，按群成员顺序一棒一棒跑，上一棒的正文自动喂给下一棒。
  * 用户发完就可以走开 —— 中途不需要再点一次「继续」，也不需要逐个授权。
  */
-async function runPipeline(ctx, { groupId, group, members, tasks, prompt }) {
+async function runPipeline(ctx, { groupId, group, members, tasks, prompt, round }) {
   const total = tasks.length;
   const nameOf = (id) => members.find((m) => m.id === id)?.name ?? id;
   let upstreamText = '';
@@ -765,9 +880,15 @@ async function runPipeline(ctx, { groupId, group, members, tasks, prompt }) {
     const member = members.find((m) => m.id === task.botId);
 
     // 轮到这一棒：任务转 running，气泡挂上「正在执行…」
+    let aborted = false;
     try {
       await writeGroup(groupId, (g) => {
         const stored = g.tasks.find((t) => t.id === task.id);
+        // 用户在等待期间点了停止：这一棒已经被标成跳过/已停止，别再把它拉起来
+        if (stored && (stored.status === 'skipped' || stored.status === 'cancelled')) {
+          aborted = true;
+          return g;
+        }
         if (stored) {
           stored.status = 'running';
           stored.startedAt = nowIso();
@@ -792,6 +913,7 @@ async function runPipeline(ctx, { groupId, group, members, tasks, prompt }) {
       ctx?.logger?.error?.(`[bot-group-chat] 流水线起棒失败: ${e?.message ?? e}`);
       return;
     }
+    if (aborted) return;
 
     // 每一棒都重读一次群：上一棒刚贴进群的正文也要进这一棒的上下文
     const liveGroup = (await loadGroup(groupId).catch(() => null)) ?? group;
@@ -802,50 +924,44 @@ async function runPipeline(ctx, { groupId, group, members, tasks, prompt }) {
       botId: task.botId,
       text: prompt,
       dryRun: task.dryRun,
+      round,
       stage: { index: index + 1, total, name: task.botName, upstreamName, upstreamText },
     });
 
-    let report = '';
-    let reply = '';
-    let error = '';
-    let nested = [];
-    try {
-      const raw = await runBotTask(ctx, { botId: task.botId, task: taskText, dryRun: task.dryRun });
-      report = resultToText(raw);
-      if (!report) report = '（运行结束，但没有输出）';
-      reply = await readRunReply(report);
-      nested = await readNestedDispatches(extractRunId(report));
-    } catch (e) {
-      error = String(e?.message ?? e);
-      report = `⚠️ 执行失败：${error}`;
-    }
+    const { cancelled, error = '', report = '', reply = '', nested = [] } = await runStage(ctx, {
+      groupId,
+      task,
+      taskText,
+      dryRun: task.dryRun,
+    });
 
     let stopped = false;
     try {
       await writeGroup(groupId, (g) => {
         const stored = g.tasks.find((t) => t.id === task.id);
-        if (stored) {
-          stored.status = error ? 'failed' : 'done';
+        if (stored && stored.status !== 'cancelled') {
+          stored.status = cancelled ? 'cancelled' : error ? 'failed' : 'done';
           stored.endedAt = nowIso();
           if (error) stored.error = error;
           else stored.report = report;
         }
         const message = g.messages.find((m) => m.taskId === task.id);
         if (message) {
-          message.text = reply || report;
-          if (reply && report) message.report = report;
+          message.text = cancelled ? '（已停止）' : reply || report;
+          if (!cancelled && reply && report) message.report = report;
           else delete message.report;
           delete message.pending;
         }
-        mirrorNested(g, nested, task, nameOf);
-        // 这一棒失败就别让后面的棒一直「排队中」——标成跳过并说明原因
-        if (error) {
+        if (!cancelled) mirrorNested(g, nested, task, nameOf);
+        // 这一棒没跑成（失败 / 被停止）就别让后面的棒一直「排队中」
+        if (error || cancelled) {
           stopped = true;
+          const why = cancelled ? `上一棒（${task.botName}）被停止` : `上一棒（${task.botName}）失败，流水线中止`;
           for (const rest of g.tasks) {
             if (rest.status !== 'queued') continue;
             if (!tasks.some((t) => t.id === rest.id)) continue;
             rest.status = 'skipped';
-            rest.error = `上一棒（${task.botName}）失败，流水线中止`;
+            rest.error = why;
             rest.endedAt = nowIso();
           }
         }
@@ -1120,7 +1236,24 @@ function makeRoutes(ctx) {
             targetIds: Array.isArray(body.targetIds) ? body.targetIds : undefined,
             dryRun: body.dryRun === true,
             pipeline: body.pipeline === true,
+            mode: str(body.mode),
           });
+          ok(res, value);
+        } catch (e) {
+          fail(res, e);
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cancel`,
+      handler: async (req, res) => {
+        if (await guard(req, res, 'POST')) return;
+        try {
+          const body = await readJsonBody(req);
+          const groupId = str(body.groupId);
+          if (!/^g_[a-z0-9]{4,40}$/.test(groupId)) throw httpError(400, 'INVALID_ARGS', 'groupId 不合法');
+          const value = await cancelGroup(groupId);
           ok(res, value);
         } catch (e) {
           fail(res, e);
@@ -1320,6 +1453,8 @@ export {
   nestedCallsFromRun,
   readRunReply,
   readNestedDispatches,
+  cancelGroup,
+  requestCancel,
   runCost,
   resolveGroupRef,
   postToGroup,
