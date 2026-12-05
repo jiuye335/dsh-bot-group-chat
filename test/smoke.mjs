@@ -38,12 +38,22 @@ function check(label, fn) {
 const routes = [];
 const logs = [];
 const effects = [];
+const toolDefs = [];
+const toolCalls = [];
 const fakeCtx = {
   logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) },
   effect: (fn, label) => effects.push({ fn, label }),
   tools: {
     get: (name) => (name === 'bot_run' ? { name } : undefined),
-    call: async () => '（假运行）',
+    // 记下每次 bot_run 的真实任务文本，流水线测试要靠它证明「上一棒传给了下一棒」
+    call: async (name, args) => {
+      toolCalls.push({ name, args });
+      return `（假运行 ${toolCalls.length}）`;
+    },
+    register: (definition) => {
+      toolDefs.push(definition);
+      return () => {};
+    },
   },
   webServer: {
     register(route) {
@@ -220,6 +230,47 @@ await check('派发（演习）→ 后台跑完 → 每个成员回填一条、�
     assert.equal(message.pending, undefined, '回填后不该还挂着 pending');
     assert.ok(message.text.length > 0, '回填正文是空的');
   }
+});
+
+await check('流水线：一条消息串起全群，上一棒正文喂给下一棒（不用再授权）', async () => {
+  assert.ok(testGroupId, '上一条没建出群');
+  const before = toolCalls.length;
+  const res = await callRoute('/dispatch', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/dispatch',
+    body: { groupId: testGroupId, text: '冒烟流水线：从设定一路写到正文', dryRun: true, pipeline: true },
+  });
+  const payload = res.json();
+  assert.equal(payload.ok, true, JSON.stringify(payload));
+  assert.equal(payload.value.pipeline, true, '响应要标出这是流水线');
+  // 没点名时默认全群，按成员顺序接力
+  assert.deepEqual(payload.value.targets.map((item) => item.id), memberIds);
+
+  let state = null;
+  for (let i = 0; i < 60; i += 1) {
+    state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${testGroupId}` })).json().value;
+    const stuck = state.tasks.some((task) => task.status === 'running' || task.status === 'queued');
+    const allThere = payload.value.taskIds.every((id) => state.tasks.some((task) => task.id === id));
+    if (allThere && !stuck) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const mine = state.tasks.filter((task) => payload.value.taskIds.includes(task.id));
+  assert.equal(mine.length, memberIds.length);
+  for (const task of mine) {
+    assert.equal(task.status, 'done', `流水线某一棒没跑完：${task.status} ${task.error ?? ''}`);
+    assert.ok(task.report, '每一棒都要留下运行报告');
+  }
+  const calls = toolCalls.slice(before);
+  assert.equal(calls.length, memberIds.length, '每一棒只调一次 bot_run');
+  // 第二棒的任务文本里必须出现第一棒的产出 —— 这才是「接力」而不是各跑各的
+  const second = String(calls[1]?.args?.task ?? '');
+  assert.ok(second.includes('【流水线】'), '流水线提示没写进任务');
+  assert.ok(second.includes('（假运行 '), '上一棒的产出没有传给下一棒');
+  assert.ok(second.includes('第 2/'), '没有标出这是第几棒');
+  // 群里的气泡：用户 1 条 + 每棒 1 条，且都不再 pending
+  const botMessages = state.messages.filter((message) => message.role === 'bot');
+  assert.equal(botMessages.length, memberIds.length * 2, '两轮派发各有每成员一条回填');
+  assert.ok(botMessages.every((message) => message.pending === undefined));
 });
 
 await check('清空 → 解散（临时目录里的群真被删掉）', async () => {
@@ -481,6 +532,106 @@ await check('有数据的群聊页能渲染且副作用不炸（防白屏回归�
   } finally {
     for (const undo of restore) undo();
   }
+});
+
+// 嵌套派发：管理型 Bot（主编）在自己 run 里调 bot_run 派活给下游，
+// 这一步要能被认出来、下游 run id 要能抠出来，否则下游正文永远不会回流到群里。
+await check('管理 Bot 的嵌套派发能被拆出来（下游正文才会回流到群里）', () => {
+  const run = {
+    id: 'run_aaaaaaaa',
+    steps: [
+      { kind: 'llm', result: { output: '我来安排：先让码字写第一章。' } },
+      {
+        kind: 'tool',
+        name: 'bot_run',
+        args: { botId: 'b2', task: '写第一章', dryRun: false },
+        result: '已经开始执行 bot_run\nrun_id: run_bbbbbbbb\n状态：success',
+      },
+      {
+        kind: 'tool',
+        name: 'bot_run',
+        args: JSON.stringify({ botId: 'b3', task: '写第二章' }),
+        result: 'run_cccccccc 状态：success',
+      },
+      // 不是 bot_run 的工具步骤必须被忽略
+      { kind: 'tool', name: 'bot_show', args: { botId: 'b2' }, result: 'run_dddddddd 不该被当成派发' },
+      // 同一个 run 被派两次也只能算一条
+      { kind: 'tool', name: 'bot_run', args: { botId: 'b2', task: '写第一章（重试）' }, result: 'run_bbbbbbbb' },
+    ],
+  };
+  const calls = host.nestedCallsFromRun(run);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls.map((c) => c.botId), ['b2', 'b3']);
+  assert.deepEqual(calls.map((c) => c.runId), ['run_bbbbbbbb', 'run_cccccccc']);
+  assert.equal(calls[0].task, '写第一章');
+  assert.equal(calls[0].dryRun, false);
+  assert.equal(calls[1].task, '写第二章');
+  assert.equal(calls[1].dryRun, false);
+
+  assert.equal(host.nestedCallsFromRun(null).length, 0);
+  assert.equal(host.nestedCallsFromRun({ steps: 'nope' }).length, 0);
+
+  // 运行记录里最后一条 llm 输出才是这条 run 的回答正文
+  assert.equal(
+    host.lastLlmOutput({
+      steps: [
+        { kind: 'llm', result: { output: '开头' } },
+        { kind: 'tool', result: { output: '工具输出不算回答' } },
+        { kind: 'llm', result: { output: '最后的回答' } },
+      ],
+    }),
+    '最后的回答',
+  );
+  assert.equal(host.lastLlmOutput({ steps: [] }), '');
+  assert.equal(host.lastLlmOutput(null), '');
+});
+
+// 群总线：Bot 跑起来只拿得到「注册进工具表」的工具，所以这两个工具必须真的注册进去，
+// 否则主编读不到下游的正文、码字也没法把稿子贴进群，流水线照样断。
+await check('群总线工具 group_post / group_read 已注册（注册即对模型可见）', () => {
+  const names = toolDefs.map((definition) => definition.name);
+  assert.deepEqual(names, ['group_post', 'group_read']);
+  for (const definition of toolDefs) {
+    assert.equal(typeof definition.description, 'string');
+    assert.equal(typeof definition.execute, 'function', `${definition.name} 没有 execute`);
+    assert.equal(typeof definition.output?.render, 'function', `${definition.name} 没有 output.render`);
+    assert.equal(definition.parameters?.type, 'object');
+  }
+});
+
+await check('group_post 把正文写进群、group_read 读得回来（参数也校验）', async () => {
+  // 前面那条「清空 → 解散」已经把测试群删了，这里另建一个专属的，别互相踩。
+  const created = (await callRoute('/group/create', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/create',
+    body: { name: '群总线测试群', memberIds },
+  })).json();
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const busGroupId = created.value.id;
+  // 让 group_read 按 botId 反查：只有这一个群，不用给 groupId 也该找到
+  const byBot = await host.readFromGroup({ botId: memberIds[0], limit: 5 });
+  assert.match(byBot, /群总线测试群/);
+
+  const posted = await host.postToGroup({
+    groupId: busGroupId,
+    botId: memberIds[0],
+    text: '码字交稿：第一章正文，夜雨落在铁皮屋顶上。',
+  });
+  assert.match(posted, /已发进群/);
+
+  const readBack = await host.readFromGroup({ groupId: busGroupId, limit: 10 });
+  assert.match(readBack, /码字交稿：第一章正文/);
+
+  // 写进去的必须是 bot 消息、并且带署名（群里要显示成「码字 说」）
+  const state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${busGroupId}` })).json().value;
+  const busMessage = state.messages.find((message) => message.text.includes('码字交稿'));
+  assert.ok(busMessage, '群消息里没找到刚贴进去的正文');
+  assert.equal(busMessage.role, 'bot');
+  assert.equal(busMessage.botId, memberIds[0]);
+  assert.ok(busMessage.botName, '群总线消息必须带署名');
+
+  // 空正文要拒绝（不然群里会多出一堆空气泡）
+  await assert.rejects(() => host.postToGroup({ groupId: busGroupId, text: '   ' }), /不能为空/);
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? '，有失败' : ''}`);
