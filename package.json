@@ -1,6 +1,6 @@
 {
   "name": "dsh-bot-group-chat",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "type": "module",
   "description": "在 DSH 侧边栏里建一个 Bot 群聊：把已有的 dsh-bot 拉进群，一句话交给主编编排，各 Bot 按顺序接力跑完，产出自动回流到群里。",
   "main": "./index.js",
