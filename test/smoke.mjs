@@ -40,6 +40,8 @@ const logs = [];
 const effects = [];
 const toolDefs = [];
 const toolCalls = [];
+// 主编编排的假回答：只有 plan 用例会设它，别的用例保持 null，免得影响「普通派发」的断言
+let planSteps = null;
 const fakeCtx = {
   logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m), error: (m) => logs.push(m) },
   effect: (fn, label) => effects.push({ fn, label }),
@@ -48,6 +50,13 @@ const fakeCtx = {
     // 记下每次 bot_run 的真实任务文本，流水线测试要靠它证明「上一棒传给了下一棒」
     call: async (name, args) => {
       toolCalls.push({ name, args });
+      // 主编编排那一轮要求「只输出 JSON」：用一次就消耗掉，免得后台线程和置空赛跑
+      const task = String(args?.task ?? '');
+      if (planSteps && task.includes('【主编编排】')) {
+        const steps = planSteps;
+        planSteps = null;
+        return JSON.stringify({ reason: '冒烟编排', steps });
+      }
       return `（假运行 ${toolCalls.length}）`;
     },
     register: (definition) => {
@@ -304,8 +313,110 @@ await check('改稿：第二轮派发带上「第 2 轮 · 改稿」和群里的
   assert.ok(first.includes('（假运行 '), '上一版和意见没进上下文');
 });
 
-await check('停止：运行中立刻变「已停止」，排队中的直接跳过', async () => {
+await check('主编编排：parsePlan 认得 JSON、能按名字兜底、丢掉不存在的成员', () => {
+  const membersList = [
+    { id: 'bot_a', name: '主编' },
+    { id: 'bot_b', name: '码字' },
+  ];
+  const parsed = host.parsePlan(
+    '好的，我来排：\n```json\n{"reason":"先设定后正文","steps":[{"botId":"bot_a","task":"定设定"},{"name":"码字","task":"写正文"},{"botId":"bot_zzz","task":"不在群里"}]}\n```',
+    membersList,
+  );
+  assert.ok(parsed, '应该能抠出编排');
+  assert.equal(parsed.reason, '先设定后正文');
+  assert.deepEqual(parsed.steps.map((step) => step.botId), ['bot_a', 'bot_b'], '按名字也要能认出来，不存在的要丢掉');
+  assert.equal(host.parsePlan('我觉得先写第一章比较好', membersList), null, '没有 JSON 就该退回流水线');
+  assert.equal(host.parsePlan('{"steps":[]}', membersList), null, '空编排等于没编排');
+});
+
+await check('主编编排：一句话交给主编，它排出 2 棒，插件照单跑完', async () => {
   const created = (
+    await callRoute('/group/create', {
+      method: 'POST',
+      url: '/_dsh-bot-group-chat/group/create',
+      body: { name: '冒烟编排群', memberIds, managerId: memberIds[0] },
+    })
+  ).json().value;
+  const groupId = created.id;
+
+  // 让假 bot_run 在「只输出 JSON」那一轮回一份编排：第 3 棒指向不存在的 Bot，用来验证会被丢掉
+  planSteps = [
+    { botId: memberIds[0], task: '第一棒：先把设定定下来' },
+    { botId: memberIds[1], task: '第二棒：基于上一棒写正文' },
+    { botId: 'bot_nobody', task: '这一棒要被丢掉' },
+  ];
+
+  const before = toolCalls.length;
+  const res = await callRoute('/dispatch', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/dispatch',
+    body: { groupId, text: '写第一章', dryRun: true, plan: true },
+  });
+  const payload = res.json();
+  assert.equal(payload.ok, true, JSON.stringify(payload));
+  assert.equal(payload.value.plan, true, '响应要标出这是主编编排');
+  assert.equal(payload.value.manager.id, memberIds[0], '主编要从群设置里取');
+  assert.deepEqual(payload.value.targets.map((item) => item.id), [memberIds[0]], '这一轮只跑主编一个人');
+
+  let state = null;
+  for (let i = 0; i < 80; i += 1) {
+    state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${groupId}` })).json().value;
+    const stuck = state.tasks.some((task) => task.status === 'running' || task.status === 'queued');
+    if (state.tasks.length >= 3 && !stuck) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+
+  const planTask = state.tasks.find((task) => task.id === payload.value.taskIds[0]);
+  assert.equal(planTask.status, 'done', `主编那一轮没跑完：${planTask.status} ${planTask.error ?? ''}`);
+
+  const stageTasks = state.tasks.filter((task) => task.id !== planTask.id);
+  assert.equal(stageTasks.length, 2, '编排里有一棒指向不存在的 Bot，应该被丢掉');
+  assert.deepEqual(stageTasks.map((task) => task.botId), [memberIds[0], memberIds[1]]);
+  assert.ok(stageTasks.every((task) => task.status === 'done'), '编排排出来的每一棒都要跑完');
+
+  const planMessage = state.messages.find((message) => String(message.text).includes('主编编排'));
+  if (!planMessage) {
+    console.error('DEBUG messages:', JSON.stringify(state.messages.map((m) => ({ bot: m.botName, taskId: m.taskId, pending: m.pending, text: String(m.text).slice(0, 60) })), null, 1));
+  }
+  assert.ok(planMessage, '群里要显示主编排了什么');
+  assert.ok(String(planMessage.text).includes('第一棒'), '编排内容要贴出来');
+  assert.ok(String(planMessage.text).includes('写第一章'), '用户原话要能追溯');
+
+  const calls = toolCalls.slice(before);
+  assert.equal(calls.length, 3, '主编 1 次 + 编排出来的 2 棒');
+  assert.ok(String(calls[0].args.task).includes('【主编编排】'), '第一轮是让主编出编排');
+  assert.ok(String(calls[1].args.task).includes('第一棒：先把设定定下来'), '第一棒要拿到主编写的具体任务');
+  assert.ok(String(calls[2].args.task).includes('第二棒：基于上一棒写正文'), '第二棒要拿到自己的任务');
+  assert.ok(String(calls[2].args.task).includes('（假运行 '), '第二棒要能看到第一棒的产出');
+
+  assert.equal(state.group.managerId, memberIds[0], '/state 要带上主编');
+  const managerName = state.group.managerName;
+  assert.ok(managerName, '/state 要给主编名字');
+  assert.ok(
+    stageTasks.every((task) => task.via === managerName),
+    `每一棒都要记下是主编（${managerName}）派的，实际 ${JSON.stringify(stageTasks.map((task) => task.via))}`,
+  );
+
+  // 用完就删，别干扰后面按 botId 反查群的用例
+  await callRoute('/group/delete', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/delete',
+    body: { groupId },
+  });
+});
+
+// 不管主编编排那条用例成没成，都把测试群清掉：留着它会让「按 botId 反查群」撞上 GROUP_AMBIGUOUS
+for (const summary of (await callRoute('/groups')).json().value) {
+  if (summary.name === '冒烟编排群') {
+    await callRoute('/group/delete', {
+      method: 'POST',
+      url: '/_dsh-bot-group-chat/group/delete',
+      body: { groupId: summary.id },
+    });
+  }
+}
+
+await check('停止：运行中立刻变「已停止」，排队中的直接跳过', async () => {  const created = (
     await callRoute('/group/create', {
       method: 'POST',
       url: '/_dsh-bot-group-chat/group/create',
@@ -495,7 +606,8 @@ await check('选中的成员看得清但不刺眼（实线边 + ✓ + 数字回�
   assert.ok(src.includes("color: on ? T.text : T.text3"), '选中态用正文色，不要白字');
   assert.ok(!src.includes("color: on ? '#fff'"), '成员按钮不许再用白字');
   assert.ok(!src.includes('boxShadow: on'), '不要外发光：谁被派到由下面的确认条说');
-  assert.ok(src.includes("on ? `✓ @${member.name}` : `@${member.name}`"), '选中的按钮要有 ✓ 前缀');
+  assert.ok(src.includes("`${on ? '✓ ' : ''}@${member.name}"), '选中的按钮要有 ✓ 前缀');
+  assert.ok(src.includes("member.name === managerName ? '（主编）'"), '主编要标出来');
   assert.ok(src.includes('派发给 ${selectedIds.length}/${members.length} 位'), '要回显「选了几位」');
   assert.ok(src.includes('已派发给'), '派发成功后要有确认条');
   assert.ok(src.includes('aria-pressed'), '选中态要带 aria-pressed');
