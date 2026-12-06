@@ -780,6 +780,8 @@ window.__ModuleLoader__.load({
       const [sending, setSending] = React.useState(false);
       const [error, setError] = React.useState('');
       const [dialog, setDialog] = React.useState(null);
+      // 归档：默认不显示（那批记录不再进 Bot 的上下文），点一下能翻出来看
+      const [showArchived, setShowArchived] = React.useState(false);
       const [voiceState, setVoiceState] = React.useState(() => voicePluginState());
       // 派发成功后的一行确认（"已派发给 @A、@B"）：服务端回了谁被执行，就照实说，几秒后自己消失。
       const [notice, setNotice] = React.useState(''); // idle | recording | busy
@@ -920,7 +922,11 @@ window.__ModuleLoader__.load({
       }, [detail?.messages?.length, detail?.messages?.[detail.messages.length - 1]?.text]);
 
       const members = detail?.members ?? [];
-      const messages = detail?.messages ?? [];
+      const allMessages = detail?.messages ?? [];
+      // 归档那批默认收起来：它们已经不进 Bot 的上下文了，界面上也别占着屏幕
+      const archivedMessages = allMessages.filter((message) => message.archived);
+      const messages = showArchived ? allMessages : allMessages.filter((message) => !message.archived);
+      const archives = detail?.group?.archives ?? [];
       const runningCount = (detail?.tasks ?? []).filter((task) => task.status === 'running').length;
       const selectedIds = members.filter((m) => targets[m.id]).map((m) => m.id);
       // 主编：群设置里指定的那个；没指定时后端会按名字猜（名字里带「主编」的）
@@ -988,7 +994,10 @@ window.__ModuleLoader__.load({
                 : '已派发';
           const tail = dryRun ? '（演习）' : '';
           const miss = skipped.length > 0 ? `；没派出去：${skipped.map((item) => `${item.name}（${item.reason}）`).join('、')}` : '';
-          setNotice(`${head}${tail}${miss}`);
+          const archived = payload?.archived
+            ? `；上一批已归档（${payload.archived.messageCount} 条：${payload.archived.title}）`
+            : '';
+          setNotice(`${head}${tail}${miss}${archived}`);
           await Promise.all([refreshDetail(activeId), refreshGroups()]);
         } catch (e) {
           setError(errorText(e));
@@ -1054,6 +1063,20 @@ window.__ModuleLoader__.load({
         } catch (e) {
           setError(errorText(e));
         }
+      };
+
+      // 手动归档：把现在这批记录收起来（写下一章之前也可以交给插件自动做）
+      const archiveNow = async () => {
+        if (!activeId) return;
+        const payload = await api('/group/archive', { method: 'POST', body: { groupId: activeId, action: 'now' } });
+        if (!payload || payload.ok === false) {
+          setError(payload?.error?.message ?? '归档失败');
+          return;
+        }
+        const record = payload.value?.archived;
+        setNotice(record ? `已归档 ${record.messageCount} 条（${record.title}）—— 后面的 Bot 不会再读它们` : '没有新内容需要归档');
+        setShowArchived(false);
+        await refreshDetail(activeId);
       };
 
       const deleteGroup = async () => {
@@ -1206,6 +1229,7 @@ window.__ModuleLoader__.load({
               members.length > 8 ? h('span', { style: { fontSize: '11px', color: T.text3 } }, `+${members.length - 8}`) : null,
             ),
             h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '6px' } },
+              h(Button, { onClick: archiveNow, title: '把现在的记录打包归档，后面的 Bot 不再重读它们（进度卡还在）' }, '归档'),
               h(Button, { onClick: () => setDialog({ mode: 'members' }), title: '增减成员' }, '成员'),
               h(Button, { onClick: clearGroup, title: '清空消息' }, '清空'),
               h(Button, { onClick: deleteGroup, title: '解散这个群' }, '解散'),
@@ -1213,6 +1237,26 @@ window.__ModuleLoader__.load({
           ),
           // 进度卡：Bot 的「压缩版上下文」，人也能改
           h(CardStrip, { card: detail?.group?.card, onEdit: () => setDialog({ mode: 'card' }) }),
+          // 归档条：上一批（比如上一章）已经收起来了，不占 Bot 的上下文
+          archives.length > 0
+            ? h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  padding: '6px 14px',
+                  fontSize: '11px',
+                  color: T.text3,
+                  borderBottom: `1px solid ${T.border}`,
+                  background: T.l1,
+                },
+              },
+              h('span', { style: { flex: 1 } }, `已归档 ${archives.length} 批 · ${archivedMessages.length} 条（最近：${archives[archives.length - 1]?.title ?? ''}）`),
+              h(Button, { onClick: () => setShowArchived((value) => !value), title: '归档只是不进上下文，原文还在' }, showArchived ? '收起归档' : '看一眼'),
+            )
+            : null,
           // 消息区
           h(
             'div',
