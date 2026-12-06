@@ -28,8 +28,8 @@ export const name = 'bot-group-chat';
  */
 export const inject = ['tools', 'webServer'];
 
-/** Bot 原插件的家目录（只读身份，不改它）。 */
-const BOT_HOME = path.join(os.homedir(), '.dsh', 'bot');
+/** Bot 原插件的家目录（只读身份，不改它）；配置里可以用 botHome 换掉（测试也用它）。 */
+let BOT_HOME = path.join(os.homedir(), '.dsh', 'bot');
 /** 本插件自己的数据目录；可以在插件配置里用 dataDir 换掉（测试也用它）。 */
 let GROUP_HOME = path.join(os.homedir(), '.dsh', 'bot-group-chat');
 
@@ -56,6 +56,22 @@ const CARD_FIELD_CHARS = 700;
 const CARD_MESSAGES = 3;
 /** 一张卡渲染出来最多多少字。 */
 const CARD_TOTAL_CHARS = 2400;
+
+/**
+ * 一棒跑完却没留下任何正文时用的错误说明。
+ *
+ * 真实故障（2026-12-06）：模型把工具调用当成正文写出来（`<tool_code>…</tool_code>`、
+ * `<｜｜DSML｜｜ …>`），插件剥完壳就只剩空字符串 —— 这等于这一棒什么也没交。
+ * 以前会当成成功、把空壳往下传，流水线看起来跑完了其实什么都没产出；现在判失败、停在这一棒。
+ */
+const EMPTY_REPLY_ERROR = '模型这一轮只输出了工具调用标记，没有留下正文';
+
+/** 判断一棒算不算「白跑」：能读到运行记录、没正文、也没用 group_post 交过东西。 */
+function isDryRunStage({ cancelled, error, reply, posted, runFound }) {
+  if (cancelled || error) return false;
+  if (!runFound) return false; // 读不到运行记录时不敢下结论，按原来的「回报告」处理
+  return !str(reply) && !posted;
+}
 
 /** 本次宿主进程的标记：用来识别重启后残留的 running 任务。 */
 const BOOT_ID = `boot_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -772,35 +788,44 @@ async function runPlan(ctx, { groupId, group, members, planTask, prompt, dryRun,
   if (!manager) return;
 
   const planText = buildPlanPrompt({ group, members: members, text: prompt, dryRun });
-  const { cancelled, error = '', report = '', reply = '' } = await runStage(ctx, {
+  const { cancelled, error = '', report = '', reply = '', posted = false, runFound = false } = await runStage(ctx, {
     groupId,
     task: planTask,
     taskText: planText,
     dryRun,
   });
+  // 主编这一轮白跑（只有工具标记、没正文也没交东西）：别拿空编排去跑全群，直接停在这里说清楚
+  const planDry = isDryRunStage({ cancelled, error, reply, posted, runFound });
 
   const rawAnswer = `${reply}\n${report}`;
-  const plan = cancelled || error ? null : parsePlan(rawAnswer, members);
+  const plan = cancelled || error || planDry ? null : parsePlan(rawAnswer, members);
 
   if (!plan) {
-    // 编排失败：把主编这一轮的说明留在群里，然后按流水线兜底
+    // 编排失败：把主编这一轮的说明留在群里，然后按流水线兜底（白跑则不兜底，避免白花钱）
     await writeGroup(groupId, (g) => {
       const stored = g.tasks.find((t) => t.id === planTask.id);
       if (stored && stored.status !== 'cancelled') {
-        stored.status = cancelled ? 'cancelled' : error ? 'failed' : 'done';
+        stored.status = cancelled ? 'cancelled' : error || planDry ? 'failed' : 'done';
         stored.endedAt = nowIso();
-        stored.report = error ? `⚠️ 执行失败：${error}` : report || '（没有输出）';
+        stored.report = error
+          ? `⚠️ 执行失败：${error}`
+          : planDry
+            ? `⚠️ ${EMPTY_REPLY_ERROR}（主编没排出来，流水线没有启动）`
+            : report || '（没有输出）';
+        if (planDry) stored.error = EMPTY_REPLY_ERROR;
       }
       const message = g.messages.find((m) => m.taskId === planTask.id);
       if (message) {
         message.text = cancelled
           ? '（已停止）'
-          : `（主编这一轮没有给出可执行的编排，按群成员顺序跑一遍）\n${clampText(reply || report, 1500)}`;
+          : planDry
+            ? `（主编这一轮没有留下正文：${EMPTY_REPLY_ERROR}。编排没出来，流水线没有启动 —— 重发一次通常就好）`
+            : `（主编这一轮没有给出可执行的编排，按群成员顺序跑一遍）\n${clampText(reply || report, 1500)}`;
         delete message.pending;
       }
       return g;
     });
-    if (cancelled) return;
+    if (cancelled || planDry) return;
     const fallback = await appendStageTasks(
       groupId,
       group.memberIds
@@ -1093,13 +1118,18 @@ async function runStage(ctx, { groupId, task, taskText, dryRun }) {
       const message = String(outcome.error?.message ?? outcome.error);
       return { cancelled: false, error: message, report: `⚠️ 执行失败：${message}`, reply: '', nested: [] };
     }
-    let report = resultToText(outcome.value);
-    if (!report) report = '（运行结束，但没有输出）';
+    const report = resultToText(outcome.value) || '（运行结束，但没有输出）';
+    const runId = extractRunId(report);
+    const record = runId ? await loadRun(runId) : null;
+    // Bot 也可能把正文直接 group_post 进群、自己不留一句话 —— 那也是真交付，不算空回答。
+    const posted = Boolean(record?.steps?.some((step) => step?.kind === 'tool' && step?.name === 'group_post'));
     return {
       cancelled: false,
       report,
-      reply: await readRunReply(report),
-      nested: await readNestedDispatches(extractRunId(report)),
+      reply: record ? lastLlmOutput(record) : '',
+      runFound: Boolean(record),
+      posted,
+      nested: await readNestedDispatches(runId),
     };
   } finally {
     endRun(key);
@@ -1170,23 +1200,25 @@ async function runAll(ctx, { groupId, group, members, tasks, prompt, round }) {
       // 管理型 Bot 会在自己这一轮里再派活给下游（bot_run 套 bot_run）：
       // 那些 run 的正文必须补进群，否则读者只看到主编一句「已安排」，正文永远不露面。
       const outcome = await runStage(ctx, { groupId, task, taskText, dryRun: task.dryRun });
-      const { cancelled, error = '', report = '', reply = '', nested = [] } = outcome;
+      const { cancelled, error = '', report = '', reply = '', nested = [], posted = false, runFound = false } = outcome;
+      // 跑完却没留下正文（只吐了工具调用标记、也没用 group_post 交东西）→ 这一棒什么也没交，判失败
+      const failure = error || (isDryRunStage({ cancelled, error, reply, posted, runFound }) ? EMPTY_REPLY_ERROR : '');
       try {
         await writeGroup(groupId, (g) => {
           const stored = g.tasks.find((t) => t.id === task.id);
           if (stored && stored.status !== 'cancelled') {
-            stored.status = cancelled ? 'cancelled' : error ? 'failed' : 'done';
+            stored.status = cancelled ? 'cancelled' : failure ? 'failed' : 'done';
             stored.endedAt = nowIso();
-            if (error) stored.error = error;
+            if (failure) stored.error = failure;
             else stored.report = report;
           }
           const message = g.messages.find((m) => m.taskId === task.id);
           if (message) {
             // 气泡主体放回答正文；执行报告收进「运行详情」里，别把群刷满
             message.text = cancelled
-        ? '（已停止）'
-        : reply || report || '（这一轮只调用了工具，没留下正文；点「运行详情」看它跑了什么）';
-            if (!cancelled && reply && report) message.report = report;
+              ? '（已停止）'
+              : reply || (failure ? `（这一棒没有留下正文：${failure}）` : report);
+            if (!cancelled && report) message.report = report;
             else delete message.report;
             delete message.pending;
           }
@@ -1264,37 +1296,43 @@ async function runPipeline(ctx, { groupId, group, members, tasks, prompt, round 
       stage: { index: index + 1, total, name: task.botName, upstreamName, upstreamText },
     });
 
-    const { cancelled, error = '', report = '', reply = '', nested = [] } = await runStage(ctx, {
+    const { cancelled, error = '', report = '', reply = '', nested = [], posted = false, runFound = false } = await runStage(ctx, {
       groupId,
       task,
       taskText,
       dryRun: task.dryRun,
     });
+    // 这一棒白跑了？没正文、也没用 group_post 交东西 → 停在这里，别拿空壳往下传
+    const failure = error || (isDryRunStage({ cancelled, error, reply, posted, runFound }) ? EMPTY_REPLY_ERROR : '');
 
     let stopped = false;
     try {
       await writeGroup(groupId, (g) => {
         const stored = g.tasks.find((t) => t.id === task.id);
         if (stored && stored.status !== 'cancelled') {
-          stored.status = cancelled ? 'cancelled' : error ? 'failed' : 'done';
+          stored.status = cancelled ? 'cancelled' : failure ? 'failed' : 'done';
           stored.endedAt = nowIso();
-          if (error) stored.error = error;
+          if (failure) stored.error = failure;
           else stored.report = report;
         }
         const message = g.messages.find((m) => m.taskId === task.id);
         if (message) {
           message.text = cancelled
-        ? '（已停止）'
-        : reply || report || '（这一轮只调用了工具，没留下正文；点「运行详情」看它跑了什么）';
-          if (!cancelled && reply && report) message.report = report;
+            ? '（已停止）'
+            : reply || (failure ? `（这一棒没有留下正文：${failure}）` : report);
+          if (!cancelled && report) message.report = report;
           else delete message.report;
           delete message.pending;
         }
         if (!cancelled) mirrorNested(g, nested, task, nameOf);
-        // 这一棒没跑成（失败 / 被停止）就别让后面的棒一直「排队中」
-        if (error || cancelled) {
+        // 这一棒没跑成（失败 / 白跑 / 被停止）就别让后面的棒一直「排队中」
+        if (failure || cancelled) {
           stopped = true;
-          const why = cancelled ? `上一棒（${task.botName}）被停止` : `上一棒（${task.botName}）失败，流水线中止`;
+          const why = cancelled
+            ? `上一棒（${task.botName}）被停止`
+            : failure === EMPTY_REPLY_ERROR
+              ? `上一棒（${task.botName}）没有产出正文，流水线中止`
+              : `上一棒（${task.botName}）失败，流水线中止`;
           for (const rest of g.tasks) {
             if (rest.status !== 'queued') continue;
             if (!tasks.some((t) => t.id === rest.id)) continue;
@@ -1871,6 +1909,9 @@ export function apply(ctx, config) {
   // 数据目录可配：dataDir（新名字）或 homeDir（旧名字）都认，相对路径按进程工作目录算。
   const custom = resolveDir(config?.dataDir) || resolveDir(config?.homeDir);
   if (custom) GROUP_HOME = custom;
+  // Bot 家目录一般不用改；测试会把它指到临时目录，免得碰真实运行记录。
+  const customBot = resolveDir(config?.botHome);
+  if (customBot) BOT_HOME = customBot;
   ctx?.logger?.info?.(`[bot-group-chat] 装载：bots=${path.join(BOT_HOME, 'bots')}，数据=${GROUP_HOME}`);
 
   let webServer;
@@ -1916,6 +1957,8 @@ export {
   renderCard,
   hasCardContent,
   stripToolMarkup,
+  isDryRunStage,
+  listBots,
   groupBusTools,
   computeManager,
   buildPlanPrompt,
