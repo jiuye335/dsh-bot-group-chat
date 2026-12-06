@@ -1,6 +1,6 @@
 {
   "name": "dsh-bot-group-chat",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "type": "module",
   "description": "把一个群拉进 DSH 侧边栏：多个 Bot 当群成员，一条消息交给主编编排、按顺序接力跑完，成品回流到群里；支持归档、群进度卡、Word 资料导入。",
   "main": "./index.js",
