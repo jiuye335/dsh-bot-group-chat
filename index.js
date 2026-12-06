@@ -955,7 +955,7 @@ async function runPlan(ctx, { groupId, group, members, planTask, prompt, dryRun,
 /**
  * 派发：立刻落库并返回，真正的执行在后台跑，跑完回填成群里的一条发言。
  */
-async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode, plan, archive }) {
+async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode, plan }) {
   // 派发正文的上限就按"一整章小说"来：正常章节 3000–10000 字，给到 2 万字足够，
   // 再长也不该在派发这一步被悄悄截断（截断会让 bot 拿到半截原文还照写）。
   const prompt = clampText(text, 20000);
@@ -970,15 +970,8 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
     return bot ? { ...bot, missing: false } : { id, name: id, role: '', missing: true };
   });
 
-  // 新的一批开工（比如「写第二章」）：把上一批打包归档，后面的 Bot 不用再重读第一章。
-  // 改稿不归档（它要读的正是上一轮的意见）；上一批什么也没跑成时也不归档（别把还没用的记录藏起来）。
-  const hasFinishedBatch = group.tasks.some(
-    (task) => !task.archived && ['done', 'failed', 'skipped', 'cancelled'].includes(task.status),
-  );
-  const archiveNext = archive !== false && mode !== 'revise' && hasFinishedBatch;
-  const lastUser = [...group.messages].reverse().find((m) => m.role === 'user' && !m.archived);
-  const archiveTitle = lastUser ? clampText(String(lastUser.text ?? '').trim(), 40) : '';
-  let archivedBatch = null;
+  // 归档只由作者自己按（面板上的「归档」按钮，或 /group/archive 接口）。
+  // 派发不做任何归档：谁来判「这一批结束了」？插件判不准，也不该替作者做主。
 
   // 主编编排：只把这句话交给主编，由它决定派给谁、按什么顺序。
   if (plan === true) {
@@ -1009,7 +1002,6 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
       pending: true,
     });
     const fresh = await writeGroup(groupId, (g) => {
-      if (archiveNext) archivedBatch = archiveOld(g, { title: archiveTitle });
       g.messages.push(userMessage, bubble);
       g.tasks.push(planTask);
       return g;
@@ -1032,7 +1024,6 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
       plan: true,
       manager: { id: manager.id, name: manager.name },
       round: mode === 'revise' ? 2 : 1,
-      archived: archivedBatch,
     };
   }
 
@@ -1088,7 +1079,6 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
   // 注意：这里要拿 writeGroup 返回的「写过之后」的群，
   // 否则拼进任务提示的历史里会漏掉刚发出去的这条消息。
   const fresh = await writeGroup(groupId, (g) => {
-    if (archiveNext) archivedBatch = archiveOld(g, { title: archiveTitle });
     g.messages.push(userMessage, ...botMessages);
     g.tasks.push(...tasks);
     return g;
@@ -1117,7 +1107,6 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
     skipped,
     pipeline: pipelineMode,
     round,
-    archived: archivedBatch,
   };
 }
 
@@ -1837,7 +1826,6 @@ function makeRoutes(ctx) {
             pipeline: body.pipeline === true,
             plan: body.plan === true,
             mode: str(body.mode),
-            archive: body.archive !== false,
           });
           ok(res, value);
         } catch (e) {
