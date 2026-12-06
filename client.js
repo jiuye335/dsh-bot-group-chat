@@ -785,6 +785,8 @@ window.__ModuleLoader__.load({
       const [voiceState, setVoiceState] = React.useState(() => voicePluginState());
       // 派发成功后的一行确认（"已派发给 @A、@B"）：服务端回了谁被执行，就照实说，几秒后自己消失。
       const [notice, setNotice] = React.useState(''); // idle | recording | busy
+      // 拖拽：文件拖到面板上时给一个明确的落点（松手就传进群）
+      const [dragging, setDragging] = React.useState(false);
       const voiceMode = readVoiceMode();
       const draftRef = React.useRef(null);
       const listRef = React.useRef(null);
@@ -1098,21 +1100,38 @@ window.__ModuleLoader__.load({
         return payload.value;
       };
 
-      const pickDocs = async (event) => {
-        const files = Array.from(event.target.files ?? []);
-        event.target.value = '';
-        if (files.length === 0 || !activeId) return;
+      // 拖进来 / 点「资料」选进来，走同一条路：都变成群资料，Bot 用 group_doc 读。
+      const ingestFiles = async (files) => {
+        const list = Array.from(files ?? []).filter(Boolean);
+        if (!activeId || list.length === 0) return;
         const done = [];
-        for (const file of files) {
+        const failed = [];
+        for (const file of list) {
           try {
             const value = await importDoc(file);
             done.push(`${value.doc.name}（${value.doc.chars} 字）`);
           } catch (e) {
-            setError(`${file.name}：${errorText(e)}`);
+            failed.push(`${file.name}：${errorText(e)}`);
           }
         }
-        if (done.length > 0) setNotice(`已导入资料：${done.join('、')} —— 跟 Bot 说一句「读一下资料」它就会用 group_doc 读`);
+        if (done.length > 0) {
+          setNotice(`已收进群：${done.join('、')} —— 跟 Bot 说一句「读一下资料」它就会用 group_doc 读`);
+        }
+        setError(failed.join('；'));
         await refreshDetail(activeId);
+      };
+
+      const pickDocs = async (event) => {
+        const files = Array.from(event.target.files ?? []);
+        event.target.value = '';
+        await ingestFiles(files);
+      };
+
+      // 只在真的拖着文件时才接管（拖文字、拖选中的句子不该触发）
+      const hasDraggedFiles = (event) => {
+        const types = event?.dataTransfer?.types;
+        if (!types) return false;
+        return Array.from(types).indexOf('Files') >= 0;
       };
 
       const removeDoc = async (docId) => {
@@ -1698,10 +1717,57 @@ window.__ModuleLoader__.load({
             fontFamily: T.font,
             color: T.text,
             background: T.bg,
+            // 拖拽浮层要贴着面板落，所以这里必须是定位容器
+            position: 'relative',
+          },
+          // 整个面板都能接文件：Word/txt 拖进来 = 收进群资料，Bot 用 group_doc 读。
+          onDragOver: (event) => {
+            if (!hasDraggedFiles(event)) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'copy';
+            if (!dragging) setDragging(true);
+          },
+          onDragLeave: (event) => {
+            if (event.currentTarget.contains(event.relatedTarget)) return;
+            setDragging(false);
+          },
+          onDrop: (event) => {
+            if (!hasDraggedFiles(event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            setDragging(false);
+            void ingestFiles(event.dataTransfer.files);
           },
         },
         left,
         right,
+        dragging
+          ? h(
+              'div',
+              {
+                style: {
+                  position: 'absolute',
+                  inset: '0',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  background: 'var(--dsw-alias-bg-base)',
+                  opacity: 0.92,
+                  border: '2px dashed var(--dsw-alias-brand-primary)',
+                  borderRadius: T.radius,
+                  color: 'var(--dsw-alias-brand-primary)',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  pointerEvents: 'none',
+                  zIndex: 20,
+                },
+              },
+              h('div', { style: { textAlign: 'center', lineHeight: '1.7' } },
+                h('div', null, '📄 松手就收进这个群'),
+                h('div', { style: { fontWeight: 400, fontSize: '12px', color: T.text2 } },
+                  'Word（.docx）/ txt / md 都行 —— 之后 Bot 用 group_doc 读它')),
+            )
+          : null,
         dialog
           ? dialog.mode === 'card'
             ? h(CardDialog, {
