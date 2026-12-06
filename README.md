@@ -35,6 +35,7 @@ Bot 面板是「一个 Bot 一个工作台」。真实的工作往往是几个�
    说完再点一下（按钮变成 `● 录音中`）→ 转出来的文字自动接进输入框。
 8. 写下一章时不用你手动清场：新的一批一开工，上一批会**自动归档**（不是删掉，展开还能看、也能取回来），
    后面的 Bot 不再读它。详见下面的「归档」。
+9. 有设定/旧稿写在 Word 里？点「资料」把文件传进群，Bot 就能用 `group_doc` 读（详见下面的「资料」）。
 
 ## 主编编排：只说一句话
 
@@ -161,6 +162,37 @@ Bot 面板是「一个 Bot 一个工作台」。真实的工作往往是几个�
 **被收起来的还会出现在哪些地方**：进度卡（`chapters` / `toFix` 里通常已经有摘要）、
 Bot 自己的记忆、`~/.dsh/bot/runs/` 里的运行记录（谁在什么时候花了多少钱，一直在）。
 
+## 资料：把 Word 文档给 Bot 读
+
+Bot 跑起来**没有文件系统**：它只有 `http_get` 加本插件注册的几个工具，读不到你的磁盘。
+所以「我的设定写在 Word 里，怎么给它看」的答案不是给路径，而是**把文件传进群**。
+
+**怎么传**：右栏顶部点「资料」→ 选文件（`.docx` / `.txt` / `.md` / `.json` / `.csv`，单个 ≤ 8 MB）
+→ 群里出现一条「已导入资料《XXX.docx》：13377 字」，上方多一行「资料 1 份：《XXX.docx》13377 字」。
+
+**Bot 怎么读**：它拿到的是 `group_doc` 工具：
+
+| 调用 | 作用 |
+| --- | --- |
+| `group_doc { action: "list" }` | 列出群里有哪些资料、各多少字 |
+| `group_doc { action: "read", name: "XXX" }` | 读正文，一次 6000 字 |
+| `group_doc { action: "read", name: "XXX", offset: 6000 }` | 接着读下一段（上一段末尾会告诉你 offset 是多少） |
+
+任务提示里也会带一段【群资料】清单，所以 Bot 不用先问「你有没有资料」就知道有。
+想让它读，直接说「按资料里的设定写第一章」就行。
+
+**实现细节**（为什么不用第三方库）：`.docx` 就是个 zip，插件自己解出 `word/document.xml`
+（`zlib.inflateRawSync`，支持 stored / deflate），剥掉 XML 标签、把 `</w:p>` 换成换行。
+不引 jszip 是有意的：这个插件跑在 profile 里，多一个依赖就多一次「装不上」的机会。
+
+**边界**：
+
+- 老的 `.doc`（二进制格式）读不了 —— Word 里「另存为 .docx」再传；
+- 扫描件/纯图片的 docx 抽不出字（没有 OCR），会直接告诉你「没有正文文字」；
+- 单个资料超过 40 万字会被截断（不会吃光预算）；
+- 文件存在 `~/.dsh/bot-group-chat/files/<群id>/` 下，群记录里只存文件名和字数，不存副本；
+- 点资料上的 `×` 会连磁盘文件一起删。
+
 ## 语音输入：直接用宿主那一套
 
 群聊面板**不自己录音、也不自己调 ASR** —— 麦克风按钮只是替你按一次 **`dsh-voice-scribe`**
@@ -242,6 +274,7 @@ Bot 要能用这两个工具，得在它的 `identity.json` 里放行（`capabil
 | 群消息里冒出工具调用标记 | 落库和读取时都用 `stripToolMarkup` 剥掉；剥空则写「这一轮只调用了工具，没留下正文」 | 标记不是内容，刷进群既难看又会污染上下文，下一棒还会当成范例学 |
 | 「白跑」的一棒算不算完成 | 算失败：`isDryRunStage` 判定「读到了运行记录 + 没正文 + 没用 `group_post` 交东西」，流水线停在这一棒，后面的标「跳过」 | 否则一条消息「跑完」了，实际一个字都没有，用户还以为发出来了 |
 | 会不会越聊越贵 | 新的一批开工时，上一批自动归档（标记 `archived`，不删原文）；`renderContext` 与 `group_read` 默认都跳过归档 | 写作是一批一批推进的，写第二章时第一章是账单不是资产；归档让「重读几万字」变成零，同时留了反悔的路 |
+| 我的 Word 文档怎么给 Bot | 前端读文件字节 → base64 → `POST /group/doc` → 插件解 docx（zip → `word/document.xml`）、抽正文存进群 → Bot 用 `group_doc` 分段读 | Bot 没有文件系统工具，给路径没意义；把文件收进插件、按需分段读，既不引依赖也不吃爆预算 |
 
 ## 接口
 
@@ -253,6 +286,7 @@ Bot 要能用这两个工具，得在它的 `identity.json` 里放行（`capabil
 - `POST /group/create|update|delete|clear` — `managerId` 指定主编（必须在成员里），不指定就按名字猜
 - `POST /group/card` — `{ groupId, card: { setting?, outline?, chapters?, toFix? } }`，只改传进来的段
 - `POST /group/archive` — `{ groupId, action: "now" | "restore", title?, archiveId? }`，立刻归档 / 取回
+- `POST /group/doc` — `{ groupId, action: "add" | "delete" | "list", name?, base64?, docId? }`，传资料 / 删资料 / 列资料（`add` 时 body 上限 24 MB）
 - `POST /dispatch` — `{ groupId, text, targetIds?, dryRun?, pipeline?, plan?, mode?, archive? }`，立刻返回 `{ taskIds, targets, skipped, pipeline, plan, manager?, round, archived? }`
   （`plan: true` 只跑主编那一轮，再由它排出来的几棒接力；`targets` = 真正被派到的成员，`skipped` = 点了名却没派出去的成员和原因；`archived` = 这次开工顺手归档掉的那一批），执行在后台
 - `POST /cancel` — `{ groupId }`，把运行中的标「已停止」、排队中的标「跳过」
