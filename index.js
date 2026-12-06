@@ -233,11 +233,29 @@ function renderCard(card) {
   return `【群进度卡】这是这个群目前的「已定事实」，比原始聊天记录更可信${stamp}：\n${body}`;
 }
 
+/**
+ * 模型有时会把工具调用「写」进正文里 —— `<tool_code>{...}</tool_code>` 或
+ * `<｜｜DSML｜｜ invoke ...>` 那一套。群里不该看到这些东西：一是难看，
+ * 二是后面的 Bot 用 group_read 读到会当成范例跟着学，越传越脏。
+ *
+ * 这里只剥壳，不动真话：剥完还有字就是正文，剥完是空的说明它这一轮只调了工具。
+ */
+function stripToolMarkup(text) {
+  const raw = String(text ?? '');
+  if (!raw) return '';
+  let out = raw.replace(/<tool_code>[\s\S]*?<\/tool_code>/gi, '\n');
+  out = out
+    .split('\n')
+    .filter((line) => !line.includes('｜｜DSML｜｜') && !/^\s*<\/?tool_code>\s*$/i.test(line))
+    .join('\n');
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function normalizeMessage(raw) {
   return {
     id: str(raw.id, makeId('m_')),
     role: raw.role === 'user' ? 'user' : raw.role === 'system' ? 'system' : 'bot',
-    text: str(raw.text),
+    text: stripToolMarkup(str(raw.text)),
     at: str(raw.at, nowIso()),
     ...(typeof raw.botId === 'string' ? { botId: raw.botId } : {}),
     ...(typeof raw.botName === 'string' ? { botName: raw.botName } : {}),
@@ -419,11 +437,11 @@ async function loadRun(runId) {
   }
 }
 
-/** 运行记录里最后一条 llm 输出就是这条 run 的回答正文。 */
+/** 运行记录里最后一条 llm 输出就是这条 run 的回答正文（工具调用标记要剥掉）。 */
 function lastLlmOutput(run) {
   const outputs = (Array.isArray(run?.steps) ? run.steps : [])
     .filter((step) => step?.kind === 'llm' && typeof step?.result?.output === 'string')
-    .map((step) => step.result.output.trim())
+    .map((step) => stripToolMarkup(step.result.output))
     .filter(Boolean);
   return outputs.length ? outputs[outputs.length - 1] : '';
 }
@@ -602,6 +620,7 @@ function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames
     `- group_note：更新群进度卡（设定要点 setting / 大纲进度 outline / 已完成章节 chapters / 待改要点 toFix）。`,
     `  写完一章、定下新设定、或给出关键修改意见之后，**顺手更新对应那一段**，下一棒就不用重读几万字聊天记录。`,
     `- 你派活给下游时，能在 task 里把上游正文贴过去就贴过去；贴不下就在 task 里写明「先用 group_read 看群里的最新正文」。`,
+    `- 要调工具就直接调用；别把 <tool_code>{…}</tool_code> 或 <｜｜DSML｜｜ …> 这类调用标记写进回复正文（群里只放给人看的内容，写进去会被当成正文发出来）。`,
     round === 2
       ? [
           ``,
@@ -1164,7 +1183,9 @@ async function runAll(ctx, { groupId, group, members, tasks, prompt, round }) {
           const message = g.messages.find((m) => m.taskId === task.id);
           if (message) {
             // 气泡主体放回答正文；执行报告收进「运行详情」里，别把群刷满
-            message.text = cancelled ? '（已停止）' : reply || report;
+            message.text = cancelled
+        ? '（已停止）'
+        : reply || report || '（这一轮只调用了工具，没留下正文；点「运行详情」看它跑了什么）';
             if (!cancelled && reply && report) message.report = report;
             else delete message.report;
             delete message.pending;
@@ -1262,7 +1283,9 @@ async function runPipeline(ctx, { groupId, group, members, tasks, prompt, round 
         }
         const message = g.messages.find((m) => m.taskId === task.id);
         if (message) {
-          message.text = cancelled ? '（已停止）' : reply || report;
+          message.text = cancelled
+        ? '（已停止）'
+        : reply || report || '（这一轮只调用了工具，没留下正文；点「运行详情」看它跑了什么）';
           if (!cancelled && reply && report) message.report = report;
           else delete message.report;
           delete message.pending;
@@ -1892,6 +1915,7 @@ export {
   updateCard,
   renderCard,
   hasCardContent,
+  stripToolMarkup,
   groupBusTools,
   computeManager,
   buildPlanPrompt,
