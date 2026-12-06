@@ -74,6 +74,23 @@ const DOC_READ_CHARS = 6000;
 const DOC_EXTS = ['.docx', '.txt', '.md', '.markdown', '.json', '.csv'];
 
 /**
+ * 归档摘要：归档的同时，让一个 Bot 把「以后不能忘的点」压成几行。
+ *
+ * 为什么要它：光把原文收起来，伏笔、刚定的设定、人物状态会跟着原文一起沉底 ——
+ * 写到第十章就对不上第一章了。所以归档时挑一个 Bot 读一遍这批记录，输出四段短清单；
+ * 之后每次派发都带上这几百字，等于「原文沉底、关键点浮上来」。
+ */
+const DIGEST_MAX_CHARS = 1200;
+/** 喂给提炼 Bot 的原文上限（超长就截，宁可少喂也别把预算吃光）。 */
+const DIGEST_PROMPT_CHARS = 20000;
+/** 每批摘要拼进任务提示时留多少字。 */
+const DIGEST_RENDER_CHARS = 500;
+/** 任务提示里最多带最近几批摘要。 */
+const DIGEST_RENDER_BATCHES = 3;
+/** 提炼 Bot 一个字都没留时给作者看的说明。 */
+const DIGEST_EMPTY_ERROR = '这一轮没有留下可用的关键点';
+
+/**
  * 一棒跑完却没留下任何正文时用的错误说明。
  *
  * 真实故障（2026-12-06）：模型把工具调用当成正文写出来（`<tool_code>…</tool_code>`、
@@ -238,6 +255,12 @@ function normalizeGroup(raw) {
         createdAt: str(item.createdAt, nowIso()),
         messageCount: Number(item.messageCount) || 0,
         charCount: Number(item.charCount) || 0,
+        // 归档摘要（关键点）：pending = 提炼中的、done = 已生成、failed/skipped = 没提炼出来
+        ...(str(item.digest) ? { digest: clampText(str(item.digest), DIGEST_MAX_CHARS) } : {}),
+        ...(str(item.digestStatus) ? { digestStatus: str(item.digestStatus) } : {}),
+        ...(str(item.digestBot) ? { digestBot: str(item.digestBot) } : {}),
+        ...(str(item.digestAt) ? { digestAt: str(item.digestAt) } : {}),
+        ...(str(item.digestError) ? { digestError: str(item.digestError) } : {}),
       }))
       : [],
     // 群资料：作者丢进来的 Word/txt，Bot 用 group_doc 读（群记录只存文件名和字数）
@@ -282,6 +305,97 @@ function archiveOld(group, { title } = {}) {
   // 归档记录也不能无限涨
   if (group.archives.length > 40) group.archives.splice(0, group.archives.length - 40);
   return record;
+}
+
+/** 谁来提炼关键点：优先「设定库 / 大纲 / 资料库」，其次主编，最后第一个活着的成员。 */
+function pickDigestBot(members) {
+  const alive = (members ?? []).filter((member) => member && !member.missing);
+  if (alive.length === 0) return null;
+  const suited = alive.find((member) => /设定|大纲|年表|资料库/.test(`${member.name} ${member.role ?? ''}`));
+  if (suited) return suited;
+  const manager = alive.find((member) => /主编|管理者|总管|导演|协调/.test(member.name));
+  return manager ?? alive[0];
+}
+
+/** 让提炼 Bot 读一批原文、只回四段短清单。 */
+function buildDigestPrompt({ group, bot, batch }) {
+  const body = (batch ?? [])
+    .filter((message) => !message.pending)
+    .map((message) => `【${message.role === 'user' ? '作者' : message.botName || 'Bot'}】${message.text}`)
+    .join('\n');
+  return [
+    `【归档提关键点】你是「${bot.name}」。作者刚把「${group.name}」里的一批记录归档了。`,
+    `这些原文之后不会再进任何人的上下文，所以你得把「以后写下去不能忘的东西」压成一份短清单。`,
+    ``,
+    `只输出下面四段，每段 2-4 条，每条一行、以 · 开头，总字数不超过 800：`,
+    `【伏笔与谜团】埋了什么、还没揭的（谁在查什么、谁藏了什么、什么话没说透）`,
+    `【新定下的设定】人物 / 能力 / 等级 / 势力 / 规则 —— 以后会和原文对上的那些`,
+    `【人物状态变化】谁跟谁的关系变了、谁知道了什么、谁受伤或失去了什么`,
+    `【下一章要接的】时间、地点、谁在等谁、正在发生什么`,
+    ``,
+    `规矩：只写这一批里写明的；拿不准的写成「疑似：…」；不要复述剧情、不要评论、不要写建议；`,
+    `宁可少写，也别把没发生的事写进来。`,
+    ``,
+    `--- 本批记录 ---`,
+    clampText(body, DIGEST_PROMPT_CHARS),
+  ].join('\n');
+}
+
+/** 把最近几批的归档摘要拼成任务提示里的一段（没有摘要就返回空串）。 */
+function renderArchiveDigests(group, limit = DIGEST_RENDER_BATCHES) {
+  const done = (group.archives ?? []).filter((item) => str(item.digest).trim() !== '').slice(-limit);
+  if (done.length === 0) return '';
+  return [
+    `【已归档章节的关键点】原文已经收起来了，但下面几行是不许忘的（写到后面要跟它对得上）：`,
+    ...done.map((item) => `【${clampText(item.title, 24)}】\n${clampText(item.digest, DIGEST_RENDER_CHARS)}`),
+  ].join('\n');
+}
+
+/**
+ * 跑一次「归档提关键点」。
+ *
+ * 它是一次普通的 bot 运行（走 runBotTask，预算/锁/记忆都照旧），只是结果不回群、
+ * 而是写进归档记录里；之后每次派发由 renderArchiveDigests 带上。
+ */
+async function runDigest(ctx, { groupId, archiveId, task, prompt }) {
+  const { key, run } = beginRun(groupId, task.id);
+  let cancelled = false;
+  let error = '';
+  let digest = '';
+  try {
+    const work = runBotTask(ctx, { botId: task.botId, task: prompt, dryRun: false }).then(
+      (value) => ({ value }),
+      (failure) => ({ error: failure }),
+    );
+    const outcome = await Promise.race([work, run.done]);
+    if (outcome === CANCELLED || run.cancelled) {
+      cancelled = true;
+    } else if (outcome.error) {
+      error = String(outcome.error?.message ?? outcome.error);
+    } else {
+      digest = clampText(await readRunReply(resultToText(outcome.value) || ''), DIGEST_MAX_CHARS);
+      if (!digest) error = DIGEST_EMPTY_ERROR;
+    }
+  } finally {
+    endRun(key);
+  }
+  await writeGroup(groupId, (group) => {
+    const stored = group.tasks.find((item) => item.id === task.id);
+    if (stored) {
+      stored.status = cancelled ? 'cancelled' : error ? 'failed' : 'done';
+      stored.endedAt = nowIso();
+      if (error) stored.error = error;
+      else if (!cancelled) stored.report = '归档关键点已生成';
+    }
+    const record = (group.archives ?? []).find((item) => item.id === archiveId);
+    if (record) {
+      record.digestStatus = cancelled ? 'skipped' : error ? 'failed' : 'done';
+      record.digestAt = nowIso();
+      if (error) record.digestError = error;
+      else if (!cancelled) record.digest = digest;
+    }
+    return group;
+  }).catch(() => null);
 }
 
 function normalizeCard(raw) {
@@ -371,6 +485,8 @@ function normalizeTask(raw) {
     // 主编编排里，这一棒具体要干什么（不是用户原话，而是主编写的任务）
     ...(typeof raw.instruction === 'string' && raw.instruction ? { instruction: raw.instruction } : {}),
     ...(raw.archived === true ? { archived: true, archiveId: str(raw.archiveId) } : {}),
+    // 归档摘要任务：digestFor 指向它是为哪一批归档提的关键点
+    ...(typeof raw.digestFor === 'string' && raw.digestFor ? { digestFor: raw.digestFor } : {}),
   };
 }
 
@@ -696,6 +812,7 @@ function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames
     Array.isArray(targetNames) && targetNames.length > 1 ? `这次用户一起点名了：${targetNames.join('、')}（各做各的，不用替别人干）` : '',
     card ? `` : '',
     card,
+    renderArchiveDigests(group),
     ``,
     history
       ? `${card ? '最近的群聊记录（卡里没有的细节才看这里）' : '最近的群聊记录（从旧到新）'}：\n${history}`
@@ -1686,13 +1803,97 @@ function makeRoutes(ctx) {
             ok(res, { id: updated.id, restored: archiveId || 'all', archives: updated.archives });
             return;
           }
-          if (action !== 'now') throw httpError(400, 'INVALID_ARGS', 'action 只能是 now / restore');
+          if (action === 'digest') {
+            // 给已经归档的一批补提炼关键点（升级前归档的、或者上次提炼失败的）
+            const groupRef = await loadGroup(groupId);
+            if (!groupRef) throw httpError(404, 'NO_SUCH_GROUP', '群不存在');
+            const archives = groupRef.archives ?? [];
+            const archiveId = str(body.archiveId);
+            const target = archiveId ? archives.find((item) => item.id === archiveId) : archives[archives.length - 1];
+            if (!target) throw httpError(404, 'NO_SUCH_ARCHIVE', '没有找到要提炼的归档批次');
+            const batch = groupRef.messages.filter((message) => message.archiveId === target.id);
+            if (batch.length === 0) throw httpError(400, 'EMPTY_BATCH', '这一批没有消息可提炼');
+            const digestBots = await listBots(true).catch(() => []);
+            const digestMembers = (groupRef.memberIds ?? [])
+              .map((id) => digestBots.find((bot) => bot.id === id))
+              .filter(Boolean);
+            const digestBot = pickDigestBot(digestMembers);
+            if (!digestBot) throw httpError(400, 'NO_DIGEST_BOT', '群里没有可用的 Bot 来提炼关键点');
+            const digestTask = await writeGroup(groupId, (group) => {
+              const task = normalizeTask({
+                id: makeId('t_'),
+                botId: digestBot.id,
+                botName: digestBot.name,
+                prompt: `归档提关键点：${target.title}`,
+                dryRun: false,
+                status: 'running',
+                at: nowIso(),
+                bootId: BOOT_ID,
+                digestFor: target.id,
+              });
+              group.tasks.push(task);
+              const record = (group.archives ?? []).find((item) => item.id === target.id);
+              if (record) {
+                record.digestStatus = 'pending';
+                record.digestBot = digestBot.name;
+                delete record.digestError;
+              }
+              return task;
+            });
+            void runDigest(ctx, {
+              groupId,
+              archiveId: target.id,
+              task: digestTask,
+              prompt: buildDigestPrompt({ group: groupRef, bot: digestBot, batch }),
+            });
+            ok(res, { id: groupId, archiveId: target.id, digest: { taskId: digestTask.id, botId: digestTask.botId, botName: digestTask.botName } });
+            return;
+          }
+          if (action !== 'now') throw httpError(400, 'INVALID_ARGS', 'action 只能是 now / digest / restore');
+          // 归档的同时把「以后不能忘的点」提炼出来：原文沉底，伏笔/设定/人物状态浮上来
+          const wantDigest = body.digest !== false;
+          const botList = wantDigest ? await listBots(true).catch(() => []) : [];
           let record = null;
-          const updated = await writeGroup(groupId, (g) => {
-            record = archiveOld(g, { title: str(body.title) });
-            return g;
+          let digestTask = null;
+          let digestPrompt = '';
+          const updated = await writeGroup(groupId, (group) => {
+            record = archiveOld(group, { title: str(body.title) });
+            if (!record || !wantDigest) return group;
+            const members = (Array.isArray(group.memberIds) ? group.memberIds : [])
+              .map((id) => botList.find((bot) => bot.id === id))
+              .filter(Boolean);
+            const bot = pickDigestBot(members);
+            if (!bot) {
+              record.digestStatus = 'skipped';
+              return group;
+            }
+            const batch = group.messages.filter((message) => message.archiveId === record.id);
+            digestPrompt = buildDigestPrompt({ group, bot, batch });
+            digestTask = normalizeTask({
+              id: makeId('t_'),
+              botId: bot.id,
+              botName: bot.name,
+              prompt: `归档提关键点：${record.title}`,
+              dryRun: false,
+              status: 'running',
+              at: nowIso(),
+              bootId: BOOT_ID,
+              digestFor: record.id,
+            });
+            group.tasks.push(digestTask);
+            record.digestStatus = 'pending';
+            record.digestBot = bot.name;
+            return group;
           });
-          ok(res, { id: updated.id, archived: record, archives: updated.archives });
+          if (digestTask) {
+            void runDigest(ctx, { groupId, archiveId: record.id, task: digestTask, prompt: digestPrompt });
+          }
+          ok(res, {
+            id: updated.id,
+            archived: record,
+            archives: updated.archives,
+            digest: digestTask ? { taskId: digestTask.id, botId: digestTask.botId, botName: digestTask.botName } : null,
+          });
         } catch (e) {
           fail(res, e);
         }
@@ -2378,6 +2579,10 @@ export {
   stripToolMarkup,
   isDryRunStage,
   archiveOld,
+  pickDigestBot,
+  buildDigestPrompt,
+  renderArchiveDigests,
+  runDigest,
   renderContext,
   addDoc,
   deleteDoc,
