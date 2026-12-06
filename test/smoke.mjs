@@ -1203,6 +1203,18 @@ await check('拖拽：文件拖进面板就收进群（松手即用，不用先�
   assert.ok(source.includes('await ingestFiles(files);'), 'pickDocs 没有复用 ingestFiles');
 });
 
+await check('api() 只拆一层：调用方别再取 .value（否则 "reading \'doc\'" 这种报错）', async () => {
+  const source = await readFile(path.join(root, 'client.js'), 'utf8');
+  // api() 里 return payload?.value 是唯一允许出现的一次
+  const occurrences = source.match(/(payload|result)\.value\b/g) ?? [];
+  assert.equal(occurrences.length, 0, `还有 ${occurrences.length} 处在对 api() 的返回值再取 .value（api 已经拆过一层）`);
+  // 资料导入的返回值形状写对：{ doc, docs, clipped }
+  assert.match(source, /const result = await api\('\/group\/doc'/, '导入资料没有解 api 的返回值');
+  assert.match(source, /if \(!result \|\| !result\.doc\)/, '导入资料没校验结果形状');
+  // 归档同理：拿到的是 { archived, archives }
+  assert.match(source, /const record = result\?\.archived;/, '归档还在按 { ok, value } 的旧形状取值');
+});
+
 await check('空回答判失败：只吐工具标记的那一棒标失败，后面的棒跳过', async () => {  // 先钉住判定规则本身：读得到运行记录、没正文、也没走 group_post → 算白跑
   assert.equal(host.isDryRunStage({ cancelled: false, error: '', reply: '', posted: false, runFound: true }), true);
   assert.equal(host.isDryRunStage({ cancelled: false, error: '', reply: '', posted: true, runFound: true }), false);
