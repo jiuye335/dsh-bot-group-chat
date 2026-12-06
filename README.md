@@ -33,6 +33,8 @@ Bot 面板是「一个 Bot 一个工作台」。真实的工作往往是几个�
 6. 勾上「演习」再派发 = 只跑 dry-run，不产生真实副作用（主编编排也一样，编排和每一棒都是演习）。
 7. 懒得打字就点输入框左边的 **🎤**：等同替你按一次 `dsh-voice-scribe` 的语音快捷键（默认 Alt），
    说完再点一下（按钮变成 `● 录音中`）→ 转出来的文字自动接进输入框。
+8. 写下一章时不用你手动清场：新的一批一开工，上一批会**自动归档**（不是删掉，展开还能看、也能取回来），
+   后面的 Bot 不再读它。详见下面的「归档」。
 
 ## 主编编排：只说一句话
 
@@ -105,6 +107,59 @@ Bot 面板是「一个 Bot 一个工作台」。真实的工作往往是几个�
 > 注入 `biliBasicCompactionPolicy`），而 `dsh-bot` 的 `RoutineRunner` 自己搭消息数组直调 `ctx.llm.stream`，
 > 不走 preset。好在 Bot 的上下文本来就小（`MAX_TOOL_ROUNDS = 8`、每次工具结果截到约 1500 字），
 > 真正吃上下文的是「派发时拼的那段历史」—— 进度卡压的就是这一段。
+
+## 归档：写完第一章，别让第二章重读一遍
+
+群里跑完一批活儿，聊天记录会一直堆在那儿。写第一章时这是资产，写第二章时它就是**账单**：
+每条消息都要跟任务一起塞给模型，Bot 还得从头读一遍「上上章谁提了什么意见」。
+
+归档就是把这个「上一批」收起来：记录还在，但**不再进任务上下文**，`group_read` 默认也读不到。
+
+**什么时候归档**
+
+- 自动：下一次派发时（主编编排 / 全员流水线 / 只派选中的都算）。比如你说「写第二章」，
+  第一章那批消息和任务会被打成一个归档条目（标题取的是上一条你说的「写第一章」）。
+- 手动：右栏顶部点「归档」；或在「已归档 N 批」那行点「把归档取回来」撤销。
+
+**什么时候不归档**
+
+- **改稿不归档**：改稿要读的正是上一轮的意见，收了它就得靠猜。
+- **上一批没跑完不归档**：群里还有 `running` / `queued` 的任务时不动，免得把还在跑的那批藏起来。
+
+**归档了什么、没归档什么**
+
+| 归档 | 不归档 |
+| --- | --- |
+| 群聊记录（`messages`） | 进度卡（`card`，四段已定事实） |
+| 任务记录（`tasks`） | 群设置（名字、成员、主编） |
+| | 每个 Bot 自己的记忆（`memory.jsonl`）和工作区文件 |
+
+所以归档**不会丢设定**：真正的「事实」应该落在进度卡和 Bot 的工作区里（Bot 有自己的记忆），
+聊天记录只是过程。
+
+**归档长什么样**
+
+```json
+{
+  "archived": {
+    "id": "arc_1s9x2f4k",
+    "title": "写第一章",
+    "messageCount": 12,
+    "charCount": 18342
+  }
+}
+```
+
+`charCount` 是这批消息的字符数 —— 归档省下来的，就是这部分不再重复进模型。
+
+**归档后怎么回到上下文**
+
+- 面板上那行「已归档 N 批」点开能看到是哪几批、多少条；
+- 「把归档取回来」= `POST /group/archive { action: "restore" }`，全部（或指定 `archiveId`）放回上下文；
+- 想读但不想放回：`group_read` 传 `includeArchived: true`。
+
+**被收起来的还会出现在哪些地方**：进度卡（`chapters` / `toFix` 里通常已经有摘要）、
+Bot 自己的记忆、`~/.dsh/bot/runs/` 里的运行记录（谁在什么时候花了多少钱，一直在）。
 
 ## 语音输入：直接用宿主那一套
 
@@ -186,6 +241,7 @@ Bot 要能用这两个工具，得在它的 `identity.json` 里放行（`capabil
 | 流水线的状态怎么记 | 任务有 `queued` / `running` / `done` / `failed` / `skipped` 五种状态；`queued` 的棒在轮到它时才挂「正在执行…」 | 一条消息派出六棒时，不能让六个气泡一起闪「正在执行」 |
 | 群消息里冒出工具调用标记 | 落库和读取时都用 `stripToolMarkup` 剥掉；剥空则写「这一轮只调用了工具，没留下正文」 | 标记不是内容，刷进群既难看又会污染上下文，下一棒还会当成范例学 |
 | 「白跑」的一棒算不算完成 | 算失败：`isDryRunStage` 判定「读到了运行记录 + 没正文 + 没用 `group_post` 交东西」，流水线停在这一棒，后面的标「跳过」 | 否则一条消息「跑完」了，实际一个字都没有，用户还以为发出来了 |
+| 会不会越聊越贵 | 新的一批开工时，上一批自动归档（标记 `archived`，不删原文）；`renderContext` 与 `group_read` 默认都跳过归档 | 写作是一批一批推进的，写第二章时第一章是账单不是资产；归档让「重读几万字」变成零，同时留了反悔的路 |
 
 ## 接口
 
@@ -196,8 +252,9 @@ Bot 要能用这两个工具，得在它的 `identity.json` 里放行（`capabil
 - `GET /groups`、`GET /state?id=` — 群列表 / 单个群的完整状态
 - `POST /group/create|update|delete|clear` — `managerId` 指定主编（必须在成员里），不指定就按名字猜
 - `POST /group/card` — `{ groupId, card: { setting?, outline?, chapters?, toFix? } }`，只改传进来的段
-- `POST /dispatch` — `{ groupId, text, targetIds?, dryRun?, pipeline?, plan?, mode? }`，立刻返回 `{ taskIds, targets, skipped, pipeline, plan, manager?, round }`
-  （`plan: true` 只跑主编那一轮，再由它排出来的几棒接力；`targets` = 真正被派到的成员，`skipped` = 点了名却没派出去的成员和原因），执行在后台
+- `POST /group/archive` — `{ groupId, action: "now" | "restore", title?, archiveId? }`，立刻归档 / 取回
+- `POST /dispatch` — `{ groupId, text, targetIds?, dryRun?, pipeline?, plan?, mode?, archive? }`，立刻返回 `{ taskIds, targets, skipped, pipeline, plan, manager?, round, archived? }`
+  （`plan: true` 只跑主编那一轮，再由它排出来的几棒接力；`targets` = 真正被派到的成员，`skipped` = 点了名却没派出去的成员和原因；`archived` = 这次开工顺手归档掉的那一批），执行在后台
 - `POST /cancel` — `{ groupId }`，把运行中的标「已停止」、排队中的标「跳过」
 
 ## 开发
