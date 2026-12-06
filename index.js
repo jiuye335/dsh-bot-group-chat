@@ -192,6 +192,8 @@ function normalizeGroup(raw) {
     id: str(raw.id),
     name: str(raw.name, '未命名群'),
     memberIds: Array.isArray(raw.memberIds) ? raw.memberIds.filter((id) => typeof id === 'string') : [],
+    // 主编：用户只说一句话时，由它判断该派给谁、按什么顺序。空串＝自动认（名字里带「主编」的那个）。
+    managerId: str(raw.managerId),
     createdAt: str(raw.createdAt, nowIso()),
     updatedAt: str(raw.updatedAt, nowIso()),
     // 进度卡是「替 Bot 省上下文」的那张纸；老群没有就是四段空文本
@@ -265,6 +267,8 @@ function normalizeTask(raw) {
     ...(typeof raw.bootId === 'string' ? { bootId: raw.bootId } : {}),
     ...(typeof raw.via === 'string' ? { via: raw.via } : {}),
     ...(typeof raw.runId === 'string' ? { runId: raw.runId } : {}),
+    // 主编编排里，这一棒具体要干什么（不是用户原话，而是主编写的任务）
+    ...(typeof raw.instruction === 'string' && raw.instruction ? { instruction: raw.instruction } : {}),
   };
 }
 
@@ -573,7 +577,7 @@ function renderContext(group, members, limit = CONTEXT_MESSAGES) {
 }
 
 /** 把一条群消息 + 群上下文拼成该 Bot 的任务描述。 */
-function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames, stage, round }) {
+function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames, stage, round, instruction }) {
   const roster = members.map((m) => `· ${m.name}${m.missing ? '（已不存在）' : m.role ? ` — ${m.role}` : ''}`).join('\n');
   // 有进度卡就少喂原始历史：卡里是压缩过的「已定事实」，原文留给 group_read
   const card = renderCard(group.card);
@@ -619,6 +623,9 @@ function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames
           `流水线由插件负责接力 —— 下一棒会自动拿到你的成果，你不需要调用 bot_run 再派一遍活。`,
         ].join('\n')
       : '',
+    instruction
+      ? [``, `【这一棒的具体任务（来自主编的编排）】`, instruction].join('\n')
+      : '',
     ``,
     `现在用户点名让你处理下面这条：`,
     `"""`,
@@ -634,10 +641,197 @@ function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames
     .join('\n');
 }
 
+// ---------------------------------------------------------------- 主编编排
+
+const PLAN_MAX_STEPS = 8;
+
+/** 谁是这个群的主编：群设置里指定的优先，否则按名字认（主编 / 管理者 / 总管 / 导演 / 协调）。 */
+function computeManager(group, members) {
+  const byId = new Map(members.map((m) => [m.id, m]));
+  const picked = group.managerId ? byId.get(group.managerId) : null;
+  if (picked && !picked.missing) return picked;
+  const guess = members.find((m) => !m.missing && /主编|管理者|总管|导演|协调/.test(m.name));
+  return guess ?? null;
+}
+
+/** 让主编先出一份编排：谁、按什么顺序、每一棒要什么。只认 JSON。 */
+function buildPlanPrompt({ group, members, text, dryRun }) {
+  const roster = members
+    .filter((m) => !m.missing)
+    .map((m) => `- ${m.name}（botId：${m.id}）${m.role ? `：${clampText(m.role, 60)}` : ''}`)
+    .join('\n');
+  const card = renderCard(group.card);
+  const history = renderContext(group, members, CARD_MESSAGES);
+  return [
+    `【主编编排】你是这个群的主编。用户只说了一句话，剩下由你编排：谁做、按什么顺序做、每一棒具体干什么。`,
+    `群名：${group.name}`,
+    `群成员（只能从这里面挑）：`,
+    roster,
+    card ? `${card}` : '',
+    history ? `最近的群聊记录：\n${history}` : '',
+    ``,
+    `用户这句话是：`,
+    `"""`,
+    clampText(text, 4000),
+    `"""`,
+    ``,
+    `编排规则：`,
+    `- 只挑真正需要的人，别为了凑数把全群拉上；一句话能答完的就只排一个人。`,
+    `- 顺序要接得上：谁先产出、谁基于谁的产出继续。最多 ${PLAN_MAX_STEPS} 棒。`,
+    `- 每一棒的 task 要写成给那个 Bot 看的完整任务 —— 它看不到你和用户的对话，只能看到你写的这段 + 群记录。`,
+    `- 需要上一棒产出时明确写「基于上一棒」，插件会自动把上一棒的正文贴给它。`,
+    ``,
+    `只输出下面这种 JSON，不要解释、不要 Markdown 代码块：`,
+    `{"reason":"一句话说明为什么这么排","steps":[{"botId":"bot_xxx","task":"这一棒具体要它干什么"}]}`,
+    dryRun ? `注意：这是演习（dry-run）。` : '',
+  ]
+    .filter((line) => line !== '')
+    .join('\n');
+}
+
+/** 从主编的回答里抠出编排；抠不出来返回 null（调用方退回流水线）。 */
+function parsePlan(text, members) {
+  const source = String(text ?? '');
+  const start = source.indexOf('{');
+  const end = source.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  let data;
+  try {
+    data = JSON.parse(source.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  const rawSteps = Array.isArray(data?.steps) ? data.steps : [];
+  const byId = new Map(members.map((m) => [m.id, m]));
+  const byName = new Map(members.map((m) => [m.name, m]));
+  const steps = [];
+  for (const item of rawSteps) {
+    if (!item || typeof item !== 'object') continue;
+    const botId =
+      str(item.botId) || str(byName.get(str(item.name))?.id) || str(byName.get(str(item.bot))?.id);
+    const task = str(item.task) || str(item.instruction);
+    const member = byId.get(botId);
+    if (!member || member.missing || !task) continue;
+    steps.push({ botId, name: member.name, task: clampText(task, 4000) });
+    if (steps.length >= PLAN_MAX_STEPS) break;
+  }
+  if (steps.length === 0) return null;
+  return { reason: str(data?.reason), steps };
+}
+
+/** 把编排拆成的几棒落库（排队状态），返回可交给 runPipeline 执行的任务列表。 */
+async function appendStageTasks(groupId, steps, { managerName, prompt, dryRun, round }) {
+  const tasks = steps.map((step) =>
+    normalizeTask({
+      id: makeId('t_'),
+      botId: step.botId,
+      botName: step.name,
+      prompt,
+      dryRun,
+      status: 'queued',
+      at: nowIso(),
+      bootId: BOOT_ID,
+      instruction: step.task,
+      via: managerName,
+      ...(round === 2 ? { round: 2 } : {}),
+    }),
+  );
+  await writeGroup(groupId, (g) => {
+    g.tasks.push(...tasks);
+    return g;
+  });
+  return tasks;
+}
+
+/**
+ * 主编编排：先问主编「这活怎么排」，拿到 JSON 之后由插件一棒一棒执行。
+ * 好处是用户只说一句话；派单的判断交给主编，接力和上下文由插件保证（正文不会丢）。
+ * 主编的回答不是 JSON（比如它又去派活了）时，退回「按群成员顺序跑一遍」的流水线。
+ */
+async function runPlan(ctx, { groupId, group, members, planTask, prompt, dryRun, round }) {
+  const manager = computeManager(group, members);
+  if (!manager) return;
+
+  const planText = buildPlanPrompt({ group, members: members, text: prompt, dryRun });
+  const { cancelled, error = '', report = '', reply = '' } = await runStage(ctx, {
+    groupId,
+    task: planTask,
+    taskText: planText,
+    dryRun,
+  });
+
+  const rawAnswer = `${reply}\n${report}`;
+  const plan = cancelled || error ? null : parsePlan(rawAnswer, members);
+
+  if (!plan) {
+    // 编排失败：把主编这一轮的说明留在群里，然后按流水线兜底
+    await writeGroup(groupId, (g) => {
+      const stored = g.tasks.find((t) => t.id === planTask.id);
+      if (stored && stored.status !== 'cancelled') {
+        stored.status = cancelled ? 'cancelled' : error ? 'failed' : 'done';
+        stored.endedAt = nowIso();
+        stored.report = error ? `⚠️ 执行失败：${error}` : report || '（没有输出）';
+      }
+      const message = g.messages.find((m) => m.taskId === planTask.id);
+      if (message) {
+        message.text = cancelled
+          ? '（已停止）'
+          : `（主编这一轮没有给出可执行的编排，按群成员顺序跑一遍）\n${clampText(reply || report, 1500)}`;
+        delete message.pending;
+      }
+      return g;
+    });
+    if (cancelled) return;
+    const fallback = await appendStageTasks(
+      groupId,
+      group.memberIds
+        .filter((id) => !members.find((m) => m.id === id)?.missing)
+        .map((id) => ({
+          botId: id,
+          name: members.find((m) => m.id === id)?.name ?? id,
+          task: '',
+        })),
+      { managerName: manager.name, prompt, dryRun, round },
+    );
+    if (fallback.length === 0) return;
+    void runPipeline(ctx, { groupId, group, members, tasks: fallback, prompt, round });
+    return;
+  }
+
+  // 编排成功：把主编的安排写进群，再把几棒交给流水线执行
+  await writeGroup(groupId, (g) => {
+    const stored = g.tasks.find((t) => t.id === planTask.id);
+    if (stored) {
+      stored.status = 'done';
+      stored.endedAt = nowIso();
+      stored.report = report || '（主编已给出编排）';
+    }
+    const message = g.messages.find((m) => m.taskId === planTask.id);
+    if (message) {
+      message.text = [
+        `📋 主编编排${plan.reason ? `：${plan.reason}` : ''}`,
+        `接到的事：${clampText(prompt, 60)}`,
+        ...plan.steps.map((step, index) => `${index + 1}. @${step.name} — ${clampText(step.task, 120)}`),
+      ].join('\n');
+      delete message.pending;
+    }
+    return g;
+  });
+
+  const tasks = await appendStageTasks(groupId, plan.steps, {
+    managerName: manager.name,
+    prompt,
+    dryRun,
+    round,
+  });
+  if (tasks.length === 0) return;
+  void runPipeline(ctx, { groupId, group, members, tasks, prompt, round });
+}
+
 /**
  * 派发：立刻落库并返回，真正的执行在后台跑，跑完回填成群里的一条发言。
  */
-async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode }) {
+async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode, plan }) {
   // 派发正文的上限就按"一整章小说"来：正常章节 3000–10000 字，给到 2 万字足够，
   // 再长也不该在派发这一步被悄悄截断（截断会让 bot 拿到半截原文还照写）。
   const prompt = clampText(text, 20000);
@@ -651,6 +845,60 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode 
     const bot = bots.find((b) => b.id === id);
     return bot ? { ...bot, missing: false } : { id, name: id, role: '', missing: true };
   });
+
+  // 主编编排：只把这句话交给主编，由它决定派给谁、按什么顺序。
+  if (plan === true) {
+    const manager = computeManager(group, members);
+    if (!manager) {
+      throw httpError(400, 'NO_MANAGER', '群里没有主编：先在群设置里指定一个，或者把名字里带「主编」的 Bot 拉进来');
+    }
+    const planTask = normalizeTask({
+      id: makeId('t_'),
+      botId: manager.id,
+      botName: manager.name,
+      prompt,
+      dryRun: dryRun === true,
+      status: 'running',
+      at: nowIso(),
+      bootId: BOOT_ID,
+      ...(mode === 'revise' ? { round: 2 } : {}),
+    });
+    const userMessage = normalizeMessage({ id: makeId('m_'), role: 'user', text: prompt, at: nowIso() });
+    const bubble = normalizeMessage({
+      id: makeId('m_'),
+      role: 'bot',
+      botId: manager.id,
+      botName: manager.name,
+      taskId: planTask.id,
+      text: '',
+      at: nowIso(),
+      pending: true,
+    });
+    const fresh = await writeGroup(groupId, (g) => {
+      g.messages.push(userMessage, bubble);
+      g.tasks.push(planTask);
+      return g;
+    });
+    void runPlan(ctx, {
+      groupId,
+      group: fresh,
+      members,
+      planTask,
+      prompt,
+      dryRun: dryRun === true,
+      round: mode === 'revise' ? 2 : 1,
+    });
+    return {
+      messageId: userMessage.id,
+      taskIds: [planTask.id],
+      targets: [{ id: manager.id, name: manager.name }],
+      skipped: [],
+      pipeline: false,
+      plan: true,
+      manager: { id: manager.id, name: manager.name },
+      round: mode === 'revise' ? 2 : 1,
+    };
+  }
 
   const targets = (Array.isArray(targetIds) && targetIds.length > 0 ? targetIds : group.memberIds).filter((id) =>
     group.memberIds.includes(id),
@@ -991,6 +1239,7 @@ async function runPipeline(ctx, { groupId, group, members, tasks, prompt, round 
       text: prompt,
       dryRun: task.dryRun,
       round,
+      instruction: task.instruction,
       stage: { index: index + 1, total, name: task.botName, upstreamName, upstreamText },
     });
 
@@ -1162,6 +1411,7 @@ function makeRoutes(ctx) {
               id: group.id,
               name: group.name,
               memberIds: group.memberIds,
+              managerId: group.managerId,
               createdAt: group.createdAt,
               updatedAt: group.updatedAt,
               messageCount: group.messages.length,
@@ -1191,6 +1441,7 @@ function makeRoutes(ctx) {
             id: makeId('g_'),
             name: groupName,
             memberIds: [...new Set(valid)],
+            managerId: typeof body.managerId === 'string' && valid.includes(body.managerId) ? body.managerId : '',
             createdAt: nowIso(),
             messages: [],
             tasks: [],
@@ -1215,9 +1466,12 @@ function makeRoutes(ctx) {
             if (Array.isArray(body.memberIds)) {
               g.memberIds = [...new Set(body.memberIds.filter((id) => typeof id === 'string'))];
             }
+            if (typeof body.managerId === 'string') {
+              g.managerId = g.memberIds.includes(body.managerId) ? body.managerId : '';
+            }
             return g;
           });
-          ok(res, { id: updated.id, name: updated.name, memberIds: updated.memberIds });
+          ok(res, { id: updated.id, name: updated.name, memberIds: updated.memberIds, managerId: updated.managerId });
         } catch (e) {
           fail(res, e);
         }
@@ -1301,12 +1555,22 @@ function makeRoutes(ctx) {
           const group = await loadGroup(groupId);
           if (!group) throw httpError(404, 'NO_SUCH_GROUP', '群不存在');
           const bots = await listBots().catch(() => []);
+          const members = group.memberIds.map((id) => {
+            const bot = bots.find((b) => b.id === id);
+            return bot ?? { id, name: id, role: '', missing: true };
+          });
+          const manager = computeManager(group, members);
           ok(res, {
-            group: { id: group.id, name: group.name, memberIds: group.memberIds, createdAt: group.createdAt, card: group.card },
-            members: group.memberIds.map((id) => {
-              const bot = bots.find((b) => b.id === id);
-              return bot ?? { id, name: id, role: '', missing: true };
-            }),
+            group: {
+              id: group.id,
+              name: group.name,
+              memberIds: group.memberIds,
+              managerId: group.managerId,
+              managerName: manager?.name ?? '',
+              createdAt: group.createdAt,
+              card: group.card,
+            },
+            members,
             messages: group.messages,
             tasks: group.tasks.slice(-40),
           });
@@ -1328,6 +1592,7 @@ function makeRoutes(ctx) {
             targetIds: Array.isArray(body.targetIds) ? body.targetIds : undefined,
             dryRun: body.dryRun === true,
             pipeline: body.pipeline === true,
+            plan: body.plan === true,
             mode: str(body.mode),
           });
           ok(res, value);
@@ -1628,4 +1893,9 @@ export {
   renderCard,
   hasCardContent,
   groupBusTools,
+  computeManager,
+  buildPlanPrompt,
+  parsePlan,
+  appendStageTasks,
+  runPlan,
 };
