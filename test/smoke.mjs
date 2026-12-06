@@ -717,7 +717,14 @@ await check('有数据的群聊页能渲染且副作用不炸（防白屏回归�
     inject[2] = [{ id: 'b1', name: '提纲' }, { id: 'b2', name: '作家' }];
     inject[3] = 'g1';
     inject[4] = {
-      group: { id: 'g1', name: '小说流水线', memberIds: ['b1', 'b2'], createdAt: now, updatedAt: now },
+      group: {
+        id: 'g1',
+        name: '小说流水线',
+        memberIds: ['b1', 'b2'],
+        createdAt: now,
+        updatedAt: now,
+        docs: [{ id: 'd1', name: '我的设定.docx', chars: 1200, createdAt: now, addedBy: '作者' }],
+      },
       members: [{ id: 'b1', name: '提纲' }, { id: 'b2', name: '作家' }],
       messages: [
         { id: 'm1', role: 'user', text: '第一章写起来' },
@@ -1178,6 +1185,22 @@ await check('资料：Word 文档传进群，Bot 用 group_doc 读得到（长�
     body: { groupId },
   });
   await rm(path.join(dataDir, 'files', groupId), { recursive: true, force: true });
+});
+
+await check('拖拽：文件拖进面板就收进群（松手即用，不用先点按钮）', async () => {
+  const source = await readFile(path.join(root, 'client.js'), 'utf8');
+  assert.match(source, /const ingestFiles = async \(files\) =>/, '缺少统一的收文件入口');
+  assert.match(source, /onDragOver: \(event\) => \{/, '面板没接 dragover（不 preventDefault 的话浏览器会直接把文件当网页打开）');
+  assert.match(source, /onDrop: \(event\) => \{/, '面板没接 drop');
+  assert.match(source, /dataTransfer\.files/, 'drop 时没取文件');
+  assert.match(source, /const hasDraggedFiles = \(event\) =>/, '缺少「拖的是不是文件」的判断');
+  assert.match(source, /松手就收进这个群/, '拖拽时没有落点提示');
+  // 提示层只是提示：不能拦住下面的点击/滚动
+  assert.match(source, /pointerEvents: 'none'/, '拖拽浮层会挡住交互');
+  // 拖文字不该被当成文件
+  assert.match(source, /types\)\.indexOf\('Files'\) >= 0/, '拖选中的文字也会被当成文件');
+  // 点「资料」和拖进来必须走同一条路
+  assert.ok(source.includes('await ingestFiles(files);'), 'pickDocs 没有复用 ingestFiles');
 });
 
 await check('空回答判失败：只吐工具标记的那一棒标失败，后面的棒跳过', async () => {  // 先钉住判定规则本身：读得到运行记录、没正文、也没走 group_post → 算白跑
