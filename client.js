@@ -1000,10 +1000,7 @@ window.__ModuleLoader__.load({
                 : '已派发';
           const tail = dryRun ? '（演习）' : '';
           const miss = skipped.length > 0 ? `；没派出去：${skipped.map((item) => `${item.name}（${item.reason}）`).join('、')}` : '';
-          const archived = payload?.archived
-            ? `；上一批已归档（${payload.archived.messageCount} 条：${payload.archived.title}）`
-            : '';
-          setNotice(`${head}${tail}${miss}${archived}`);
+          setNotice(`${head}${tail}${miss}`);
           await Promise.all([refreshDetail(activeId), refreshGroups()]);
         } catch (e) {
           setError(errorText(e));
@@ -1071,14 +1068,35 @@ window.__ModuleLoader__.load({
         }
       };
 
-      // 手动归档：把现在这批记录收起来（写下一章之前也可以交给插件自动做）
+      // 手动归档：把现在这批记录收起来（只有你按了才会归档，派发不会自动做）
       const archiveNow = async () => {        if (!activeId) return;
+        const count = allMessages.filter((message) => !message.archived).length;
+        if (count === 0) {
+          setNotice('没有新内容需要归档');
+          return;
+        }
+        if (!window.confirm(`把现在的 ${count} 条记录收纳起来？\n\n收纳后 Bot 不再读它们（省上下文），但原文还在、随时能取回来。`)) return;
         // api() 已经把 { ok, value } 里的 value 拆出来了，所以这里拿到的就是 { archived }。
         const result = await api('/group/archive', { method: 'POST', body: { groupId: activeId, action: 'now' } });
         const record = result?.archived;
         setNotice(record ? `已归档 ${record.messageCount} 条（${record.title}）—— 后面的 Bot 不会再读它们` : '没有新内容需要归档');
         setShowArchived(false);
         await refreshDetail(activeId);
+      };
+
+      // 把归档取回来：作者后悔了，或者想接着改上一批
+      const restoreArchives = async () => {
+        if (!activeId) return;
+        if (!window.confirm('把归档的记录取回来？\n\n取回来之后 Bot 又会读到它们（下一棒多花一些上下文）。')) return;
+        try {
+          const result = await api('/group/archive', { method: 'POST', body: { groupId: activeId, action: 'restore' } });
+          setNotice(`已取回归档（${archivedMessages.length} 条）`);
+          setShowArchived(false);
+          await refreshDetail(activeId);
+          return result;
+        } catch (e) {
+          setError(errorText(e));
+        }
       };
 
       // 资料：作者把自己的 Word/txt 传进群。Bot 没有文件系统，只能从这里读。
@@ -1378,6 +1396,7 @@ window.__ModuleLoader__.load({
               },
               h('span', { style: { flex: 1 } }, `已归档 ${archives.length} 批 · ${archivedMessages.length} 条（最近：${archives[archives.length - 1]?.title ?? ''}）`),
               h(Button, { onClick: () => setShowArchived((value) => !value), title: '归档只是不进上下文，原文还在' }, showArchived ? '收起归档' : '看一眼'),
+              h(Button, { onClick: restoreArchives, title: '把归档取回来：Bot 又会读到它们（会多花上下文）' }, '取回来'),
             )
             : null,
           // 消息区
