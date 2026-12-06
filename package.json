@@ -1,8 +1,8 @@
 {
   "name": "dsh-bot-group-chat",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
-  "description": "把已有的 dsh-bot 机器人拉进一个聊天群：@ 谁，谁就真实执行一次任务；群内置群总线（group_post / group_read），Bot 之间的产出能互相传。",
+  "description": "把已有的 dsh-bot 机器人拉进一个聊天群：只说一句话交给主编，它编排、插件照单执行并自动接力；群内置群总线（group_post / group_read / group_note），Bot 之间的产出能互相传。",
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
