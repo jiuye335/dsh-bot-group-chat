@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
-import { readFile, writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, mkdtemp, rm, readdir } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const root = path.dirname(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')));
@@ -79,11 +79,11 @@ await check('导出 name / inject / apply', () => {
   assert.deepEqual(host.inject, ['tools', 'webServer']);
   assert.equal(typeof host.apply, 'function');
 });
-await check('apply() 注册 12 条路由', () => {
+await check('apply() 注册 13 条路由', () => {
   host.apply(fakeCtx, { dataDir });
-  assert.equal(routes.length, 12, `实际 ${routes.length}`);
+  assert.equal(routes.length, 13, `实际 ${routes.length}`);
   const paths = routes.map((r) => r.path);
-  for (const wanted of ['/health', '/bots', '/groups', '/group/create', '/group/card', '/group/archive', '/state', '/dispatch', '/cancel']) {
+  for (const wanted of ['/health', '/bots', '/groups', '/group/create', '/group/card', '/group/archive', '/group/doc', '/state', '/dispatch', '/cancel']) {
     assert.ok(paths.some((p) => p.endsWith(wanted)), `缺 ${wanted}`);
   }
 });
@@ -799,9 +799,9 @@ await check('管理 Bot 的嵌套派发能被拆出来（下游正文才会回�
 
 // 群总线：Bot 跑起来只拿得到「注册进工具表」的工具，所以这两个工具必须真的注册进去，
 // 否则主编读不到下游的正文、码字也没法把稿子贴进群，流水线照样断。
-await check('群总线工具 group_post / group_read / group_note 已注册（注册即对模型可见）', () => {
+await check('群总线工具 group_post / group_read / group_note / group_doc 已注册（注册即对模型可见）', () => {
   const names = toolDefs.map((definition) => definition.name);
-  assert.deepEqual(names, ['group_post', 'group_read', 'group_note']);
+  assert.deepEqual(names, ['group_post', 'group_read', 'group_note', 'group_doc']);
   for (const definition of toolDefs) {
     assert.equal(typeof definition.description, 'string');
     assert.equal(typeof definition.execute, 'function', `${definition.name} 没有 execute`);
@@ -1071,8 +1071,116 @@ await check('归档：写下一章时上一批自动收起来，group_read 默�
   });
 });
 
-await check('空回答判失败：只吐工具标记的那一棒标失败，后面的棒跳过', async () => {
-  // 先钉住判定规则本身：读得到运行记录、没正文、也没走 group_post → 算白跑
+// 造一个最小的 docx：zip 里只放 word/document.xml（stored，不压缩），够验证「解 zip → 抽正文」。
+function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (const byte of buffer) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makeDocx(paragraphs) {
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs
+    .map((text) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`)
+    .join('')}</w:body></w:document>`;
+  const data = Buffer.from(xml, 'utf8');
+  const entryName = Buffer.from('word/document.xml', 'utf8');
+  const checksum = crc32(data);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(0x0800, 6); // 文件名用 UTF-8
+  local.writeUInt16LE(0, 8); // stored
+  local.writeUInt32LE(checksum, 14);
+  local.writeUInt32LE(data.length, 18);
+  local.writeUInt32LE(data.length, 22);
+  local.writeUInt16LE(entryName.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(0x0800, 8);
+  central.writeUInt32LE(checksum, 16);
+  central.writeUInt32LE(data.length, 20);
+  central.writeUInt32LE(data.length, 24);
+  central.writeUInt16LE(entryName.length, 28);
+  central.writeUInt32LE(0, 42); // 本地头偏移
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length + entryName.length, 12);
+  end.writeUInt32LE(local.length + entryName.length + data.length, 16);
+  return Buffer.concat([local, entryName, data, central, entryName, end]);
+}
+
+await check('资料：Word 文档传进群，Bot 用 group_doc 读得到（长文能分段）', async () => {
+  const created = (await callRoute('/group/create', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/create',
+    body: { name: '资料测试群', memberIds },
+  })).json();
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const groupId = created.value.id;
+
+  const docx = makeDocx(['第一章 · 夜雨', '沈渊推开铁门，听见了不属于人间的声音。']);
+  const added = (await callRoute('/group/doc', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/doc',
+    body: { groupId, action: 'add', name: '设定与旧稿.docx', base64: docx.toString('base64') },
+  })).json();
+  assert.equal(added.ok, true, JSON.stringify(added));
+  assert.equal(added.value.doc.name, '设定与旧稿.docx');
+  assert.ok(added.value.doc.chars >= 20, `chars=${added.value.doc.chars}`);
+
+  // 文件真的落到群目录里了（群记录只存文件名，不存几万字副本）
+  const files = await readdir(path.join(dataDir, 'files', groupId));
+  assert.equal(files.length, 1, files.join(','));
+
+  const state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${groupId}` })).json().value;
+  assert.equal(state.group.docs.length, 1);
+  assert.ok(state.messages.some((message) => message.role === 'system' && message.text.includes('已导入资料')));
+
+  const listed = await host.listDocs({ groupId });
+  assert.match(listed, /设定与旧稿\.docx/);
+  const read = await host.readDoc({ groupId, name: '设定与旧稿', offset: 0 });
+  assert.match(read, /沈渊推开铁门/);
+  assert.match(read, /《设定与旧稿\.docx》第 1-\d+ 字/);
+
+  // 长文分段：一次 6000 字，末尾告诉模型下一次的 offset
+  const longDoc = makeDocx(['长'.repeat(7000), '尾巴在最后']);
+  await host.addDoc({ groupId, name: '长文.docx', base64: longDoc.toString('base64') });
+  const first = await host.readDoc({ groupId, name: '长文.docx' });
+  assert.ok(first.length < 6200, `一次给太多了：${first.length}`);
+  assert.match(first, /offset=\d+/);
+  const tail = await host.readDoc({ groupId, name: '长文.docx', offset: 7000 });
+  assert.match(tail, /尾巴在最后/);
+
+  // 老的 .doc 读不了，要说清楚怎么办
+  await assert.rejects(
+    () => host.addDoc({ groupId, name: '旧格式.doc', base64: Buffer.from('x').toString('base64') }),
+    /另存为 \.docx/,
+  );
+
+  // 删除：群记录和磁盘文件都要清掉
+  const removed = (await callRoute('/group/doc', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/doc',
+    body: { groupId, action: 'delete', docId: added.value.doc.id },
+  })).json();
+  assert.equal(removed.value.docs.length, 1);
+
+  await callRoute('/group/delete', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/delete',
+    body: { groupId },
+  });
+  await rm(path.join(dataDir, 'files', groupId), { recursive: true, force: true });
+});
+
+await check('空回答判失败：只吐工具标记的那一棒标失败，后面的棒跳过', async () => {  // 先钉住判定规则本身：读得到运行记录、没正文、也没走 group_post → 算白跑
   assert.equal(host.isDryRunStage({ cancelled: false, error: '', reply: '', posted: false, runFound: true }), true);
   assert.equal(host.isDryRunStage({ cancelled: false, error: '', reply: '', posted: true, runFound: true }), false);
   assert.equal(host.isDryRunStage({ cancelled: false, error: '', reply: '有正文', posted: false, runFound: true }), false);
