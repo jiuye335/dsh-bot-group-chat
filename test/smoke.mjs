@@ -79,11 +79,11 @@ await check('导出 name / inject / apply', () => {
   assert.deepEqual(host.inject, ['tools', 'webServer']);
   assert.equal(typeof host.apply, 'function');
 });
-await check('apply() 注册 11 条路由', () => {
+await check('apply() 注册 12 条路由', () => {
   host.apply(fakeCtx, { dataDir });
-  assert.equal(routes.length, 11, `实际 ${routes.length}`);
+  assert.equal(routes.length, 12, `实际 ${routes.length}`);
   const paths = routes.map((r) => r.path);
-  for (const wanted of ['/health', '/bots', '/groups', '/group/create', '/group/card', '/state', '/dispatch', '/cancel']) {
+  for (const wanted of ['/health', '/bots', '/groups', '/group/create', '/group/card', '/group/archive', '/state', '/dispatch', '/cancel']) {
     assert.ok(paths.some((p) => p.endsWith(wanted)), `缺 ${wanted}`);
   }
 });
@@ -998,6 +998,77 @@ await check('group_post 把正文写进群、group_read 读得回来（参数也
 
   // 空正文要拒绝（不然群里会多出一堆空气泡）
   await assert.rejects(() => host.postToGroup({ groupId: busGroupId, text: '   ' }), /不能为空/);
+});
+
+await check('归档：写下一章时上一批自动收起来，group_read 默认读不到', async () => {
+  const created = (await callRoute('/group/create', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/create',
+    body: { name: '归档测试群', memberIds },
+  })).json();
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const groupId = created.value.id;
+
+  const waitDone = async () => {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${groupId}` })).json().value;
+      if (!state.tasks.some((task) => task.status === 'running' || task.status === 'queued')) return state;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${groupId}` })).json().value;
+  };
+
+  // 第一批：写第一章
+  const first = (await callRoute('/dispatch', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/dispatch',
+    body: { groupId, text: '写第一章', targetIds: memberIds, dryRun: true },
+  })).json();
+  assert.equal(first.ok, true, JSON.stringify(first));
+  await waitDone();
+
+  // 第二批：写第二章 —— 上一批应该被自动归档
+  const second = (await callRoute('/dispatch', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/dispatch',
+    body: { groupId, text: '写第二章', targetIds: memberIds, dryRun: true },
+  })).json();
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.ok(second.value.archived, '第二次派发应该把第一批归档');
+  assert.ok(second.value.archived.messageCount >= 2, JSON.stringify(second.value.archived));
+
+  const state = await waitDone();
+  assert.ok(state.messages.some((message) => message.archived), '第一批的消息应该标记为已归档');
+  assert.equal(state.group.archives.length, 1, JSON.stringify(state.group.archives));
+  assert.ok(state.group.archivedCount >= 2);
+  assert.ok(
+    state.messages.some((message) => !message.archived && message.role === 'user' && message.text.includes('写第二章')),
+    '刚发的这条不该被归档',
+  );
+
+  // group_read 默认读不到归档，但会说明「已归档」
+  const recent = await host.readFromGroup({ groupId, limit: 50 });
+  assert.ok(!recent.includes('写第一章'), `默认不该读归档：${recent}`);
+  assert.match(recent, /已归档/);
+  const full = await host.readFromGroup({ groupId, limit: 50, includeArchived: true });
+  assert.match(full, /写第一章/);
+
+  // 反悔：取消归档，消息重新回到上下文
+  const restored = (await callRoute('/group/archive', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/archive',
+    body: { groupId, action: 'restore' },
+  })).json();
+  assert.equal(restored.ok, true, JSON.stringify(restored));
+  const afterRestore = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${groupId}` })).json().value;
+  assert.equal(afterRestore.messages.filter((message) => message.archived).length, 0);
+  assert.equal(afterRestore.group.archives.length, 0);
+
+  await callRoute('/group/delete', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/delete',
+    body: { groupId },
+  });
 });
 
 await check('空回答判失败：只吐工具标记的那一棒标失败，后面的棒跳过', async () => {
