@@ -810,6 +810,67 @@ await check('群总线工具 group_post / group_read / group_note 已注册（�
   }
 });
 
+// 真实故障（2026-12-06 12:20 那一轮）：有的模型把工具调用当成正文写出来
+// （`<tool_code>{…}</tool_code>` 或 `<｜｜DSML｜｜ invoke …>`），群里看到的全是标记，
+// 后面的 Bot 再用 group_read 读到还会跟着学。这里锁住三件事：正文要剥壳、
+// 剥完没字也不能发空气泡、已经落盘的老消息读出来同样得是干净的。
+await check('工具调用标记不会当成正文发进群（<tool_code> / ｜｜DSML｜｜ 要剥掉）', async () => {
+  assert.equal(host.stripToolMarkup('<tool_code>\n{"tool":"group_read","args":{"limit":60}}\n</tool_code>'), '');
+  assert.equal(
+    host.stripToolMarkup(
+      '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="group_read">\n<｜｜DSML｜｜ parameter name="args">{"limit":60}</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>',
+    ),
+    '',
+  );
+  assert.equal(
+    host.stripToolMarkup('正文第一段。\n<tool_code>{"tool":"group_note"}</tool_code>\n\n正文第二段。'),
+    '正文第一段。\n\n正文第二段。',
+  );
+  assert.equal(host.stripToolMarkup('   '), '');
+
+  // 已经落盘的脏消息：/state 读出来也必须是剥过壳的
+  const created = (await callRoute('/group/create', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/create',
+    body: { name: '脏消息测试群', memberIds: memberIds.slice(0, 1) },
+  })).json();
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const dirtyGroupId = created.value.id;
+  const file = path.join(dataDir, 'groups', `${dirtyGroupId}.json`);
+  const group = JSON.parse(await readFile(file, 'utf8'));
+  const at = new Date().toISOString();
+  group.messages = [
+    {
+      id: 'm_dirty1',
+      role: 'bot',
+      botId: memberIds[0],
+      botName: '某 Bot',
+      text: '<tool_code>\n{"tool": "group_read", "args": {"limit": 60}}\n</tool_code>',
+      at,
+    },
+    {
+      id: 'm_dirty2',
+      role: 'bot',
+      botId: memberIds[0],
+      botName: '某 Bot',
+      text: '先说一句人话。\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="group_read">\n</｜｜DSML｜｜ calls>',
+      at,
+    },
+  ];
+  await writeFile(file, JSON.stringify(group, null, 2), 'utf8');
+
+  const state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${dirtyGroupId}` })).json().value;
+  assert.equal(state.messages.length, 2);
+  assert.equal(state.messages[0].text, '');
+  assert.equal(state.messages[1].text, '先说一句人话。');
+
+  await callRoute('/group/delete', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/delete',
+    body: { groupId: dirtyGroupId },
+  });
+});
+
 await check('进度卡：group_note 写卡、卡被拼进任务提示、原始历史被压到 3 条', async () => {
   const created = (await callRoute('/group/create', {
     method: 'POST',
