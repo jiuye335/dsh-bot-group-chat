@@ -485,6 +485,8 @@ window.__ModuleLoader__.load({
       });
       const [busy, setBusy] = React.useState(false);
       const [error, setError] = React.useState('');
+      // 主编：用户只说一句话时，由它决定派给谁、按什么顺序
+      const [managerId, setManagerId] = React.useState(initial?.managerId ?? '');
 
       const toggle = (id) => setPicked((prev) => ({ ...prev, [id]: !prev[id] }));
       const memberIds = bots.filter((bot) => picked[bot.id]).map((bot) => bot.id);
@@ -494,7 +496,7 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError('');
         try {
-          await onSubmit({ name: name.trim() || '新群', memberIds });
+          await onSubmit({ name: name.trim() || '新群', memberIds, managerId });
         } catch (e) {
           setError(errorText(e));
         } finally {
@@ -599,6 +601,25 @@ window.__ModuleLoader__.load({
                       h('span', { style: { marginLeft: 'auto', color: picked[bot.id] ? T.brand : T.text3 } }, picked[bot.id] ? '✓' : ''),
                     ),
                   ),
+            ),
+          ),
+          h(
+            Field,
+            {
+              label: '主编（编排者）',
+              hint: '你不用自己点人：只跟主编说话，它把活排成队，插件按它排的顺序一棒一棒执行，上一棒的正文自动交给下一棒。',
+            },
+            h(
+              'select',
+              {
+                style: { ...inputStyle, cursor: 'pointer' },
+                value: managerId,
+                onChange: (event) => setManagerId(event.target.value),
+              },
+              h('option', { value: '' }, `不指定（按名字里带「主编」的找）`),
+              bots
+                .filter((bot) => picked[bot.id])
+                .map((bot) => h('option', { key: bot.id, value: bot.id }, `${bot.name}${bot.role ? ` — ${bot.role}` : ''}`)),
             ),
           ),
           error ? h('div', { style: { color: T.err, fontSize: '12px' } }, error) : null,
@@ -743,14 +764,17 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState('');
       const [targets, setTargets] = React.useState({});
       const [dryRun, setDryRun] = React.useState(false);
-      // 「一口气跑完」：一条消息让群里成员按成员顺序接力跑完，中途不用再点继续。
-      // 默认开 —— 用户的原话就是「不希望一次一次去授权」。选择存在 localStorage 里。
-      const [pipeline, setPipeline] = React.useState(() => {
+      // 派发方式：
+      //   plan     —— 只把这句话交给主编，由它决定派给谁、按什么顺序（用户要的默认）
+      //   pipeline —— 不看人，按群成员顺序全员接力跑一遍
+      //   manual   —— 只派给勾选的人
+      const [mode, setMode] = React.useState(() => {
         try {
-          const saved = window.localStorage.getItem('dsh-bot-group-chat:pipeline');
-          return saved === null ? true : saved === '1';
+          const saved = window.localStorage.getItem('dsh-bot-group-chat:mode');
+          if (saved === 'plan' || saved === 'pipeline' || saved === 'manual') return saved;
+          return 'plan';
         } catch {
-          return true;
+          return 'plan';
         }
       });
       const [sending, setSending] = React.useState(false);
@@ -899,26 +923,29 @@ window.__ModuleLoader__.load({
       const messages = detail?.messages ?? [];
       const runningCount = (detail?.tasks ?? []).filter((task) => task.status === 'running').length;
       const selectedIds = members.filter((m) => targets[m.id]).map((m) => m.id);
+      // 主编：群设置里指定的那个；没指定时后端会按名字猜（名字里带「主编」的）
+      const managerId = detail?.group?.managerId ?? '';
+      const managerName = detail?.group?.managerName ?? '';
 
-      // 记住「一口气跑完」开关，下次打开面板还是用户上次的选择。
-      const setPipelinePref = (next) => {
-        setPipeline(next);
+      // 记住派发方式，下次打开面板还是用户上次的选择。
+      const setModePref = (next) => {
+        setMode(next);
         try {
-          window.localStorage.setItem('dsh-bot-group-chat:pipeline', next ? '1' : '0');
+          window.localStorage.setItem('dsh-bot-group-chat:mode', next);
         } catch {
           // localStorage 不可用时只影响记忆，不影响功能
         }
       };
 
-      const createGroup = async ({ name, memberIds }) => {
-        const group = await api('/group/create', { method: 'POST', body: { name, memberIds } });
+      const createGroup = async ({ name, memberIds, managerId }) => {
+        const group = await api('/group/create', { method: 'POST', body: { name, memberIds, managerId } });
         setDialog(null);
         await refreshGroups();
         setActiveId(group.id);
       };
 
-      const updateMembers = async ({ name, memberIds }) => {
-        await api('/group/update', { method: 'POST', body: { groupId: activeId, name, memberIds } });
+      const updateMembers = async ({ name, memberIds, managerId }) => {
+        await api('/group/update', { method: 'POST', body: { groupId: activeId, name, memberIds, managerId } });
         setDialog(null);
         await Promise.all([refreshGroups(), refreshDetail(activeId)]);
       };
@@ -928,9 +955,12 @@ window.__ModuleLoader__.load({
         const box = draftRef.current;
         const text = ((box ? box.value : draft) || '').trim();
         if (!text || sending || !activeId) return;
-        // 流水线模式下不需要点名：全群按成员顺序接力，一条消息跑到底。
-        if (!pipeline && selectedIds.length === 0) {
+        if (mode === 'manual' && selectedIds.length === 0) {
           setError('先选一个要 @ 的成员');
+          return;
+        }
+        if (mode === 'plan' && !managerName) {
+          setError('这个群还没有主编：点「设置」把某个成员选成主编，或者把名字里带「主编」的 Bot 拉进来');
           return;
         }
         setSending(true);
@@ -941,20 +971,21 @@ window.__ModuleLoader__.load({
             body: {
               groupId: activeId,
               text,
-              targetIds: pipeline ? undefined : selectedIds,
               dryRun,
-              pipeline,
+              ...(mode === 'plan' ? { plan: true } : mode === 'pipeline' ? { pipeline: true } : { targetIds: selectedIds }),
             },
           });
           if (box) box.value = '';
           setDraft('');
           const who = (payload?.targets ?? []).map((item) => `@${item.name}`);
           const skipped = payload?.skipped ?? [];
-          const head = payload?.pipeline
-            ? `流水线已开始（${who.length} 棒：${who.join(' → ')}）`
-            : who.length > 0
-              ? `已派发给 ${who.join('、')}`
-              : '已派发';
+          const head = payload?.plan
+            ? `已交给主编 @${payload?.manager?.name ?? managerName} 编排，人在它手上，不用你再点了`
+            : payload?.pipeline
+              ? `流水线已开始（${who.length} 棒：${who.join(' → ')}）`
+              : who.length > 0
+                ? `已派发给 ${who.join('、')}`
+                : '已派发';
           const tail = dryRun ? '（演习）' : '';
           const miss = skipped.length > 0 ? `；没派出去：${skipped.map((item) => `${item.name}（${item.reason}）`).join('、')}` : '';
           setNotice(`${head}${tail}${miss}`);
@@ -1265,11 +1296,15 @@ window.__ModuleLoader__.load({
                 // 把「选了几个」直接写出来：光看按钮颜色还不够确定，这里给个 2/3 的硬数字。
                 members.length === 0
                   ? '派发给'
-                  : pipeline
-                    ? `流水线：按下面成员顺序跑 ${members.length} 棒`
-                    : selectedIds.length === 0
-                      ? '派发给：还没选成员'
-                      : `派发给 ${selectedIds.length}/${members.length} 位`,
+                  : mode === 'plan'
+                    ? managerName
+                      ? `主编编排：@${managerName} 决定派给谁（你不用选人）`
+                      : '主编编排：群里还没设主编'
+                    : mode === 'pipeline'
+                      ? `流水线：按下面成员顺序跑 ${members.length} 棒`
+                      : selectedIds.length === 0
+                        ? '派发给：还没选成员'
+                        : `派发给 ${selectedIds.length}/${members.length} 位`,
               ),
               members.length === 0
                 ? h('span', { style: { fontSize: '11px', color: T.err } }, '群里还没有成员，先点「成员」拉人进来')
@@ -1304,7 +1339,7 @@ window.__ModuleLoader__.load({
                           transition: 'background 120ms ease, color 120ms ease',
                         },
                       },
-                      on ? `✓ @${member.name}` : `@${member.name}`,
+                      `${on ? '✓ ' : ''}@${member.name}${member.name === managerName ? '（主编）' : ''}`,
                     );
                   }),
               members.length > 1
@@ -1336,17 +1371,36 @@ window.__ModuleLoader__.load({
                   )
                 : null,
               h('span', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '10px' } },
-                h('label', {
-                  style: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: pipeline ? T.text2 : T.text3, cursor: 'pointer', fontWeight: pipeline ? 600 : 400 },
-                  title: '一条消息让全群按成员顺序接力跑完：上一棒的正文自动交给下一棒，中途不用你再点继续',
-                },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: pipeline,
-                    onChange: (event) => setPipelinePref(event.target.checked),
-                    style: { margin: 0 },
-                  }),
-                  '一口气跑完',
+                h(
+                  'label',
+                  {
+                    style: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: T.text3 },
+                    title: '主编编排＝只跟主编说话，它决定派给谁；流水线＝按成员顺序全员跑；只派选中的＝谁被点亮就给谁',
+                  },
+                  '方式',
+                  h(
+                    'select',
+                    {
+                      value: mode,
+                      onChange: (event) => setModePref(event.target.value),
+                      style: {
+                        appearance: 'none',
+                        height: '22px',
+                        padding: '0 6px',
+                        borderRadius: '6px',
+                        border: `1px solid ${T.border}`,
+                        background: 'transparent',
+                        color: mode === 'plan' ? T.text : T.text2,
+                        fontFamily: T.font,
+                        fontSize: '11px',
+                        fontWeight: mode === 'plan' ? 600 : 400,
+                        cursor: 'pointer',
+                      },
+                    },
+                    h('option', { value: 'plan' }, '主编编排'),
+                    h('option', { value: 'pipeline' }, '全员流水线'),
+                    h('option', { value: 'manual' }, '只派选中的'),
+                  ),
                 ),
                 h('label', { style: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: T.text3, cursor: 'pointer' } },
                   h('input', {
@@ -1413,9 +1467,12 @@ window.__ModuleLoader__.load({
                     void send();
                   }
                 },
-                placeholder: pipeline
-                  ? '写一件事，一条消息让全群按成员顺序跑完：Enter 发送'
-                  : '写下要派发的事；点成员名字选中（选中的会变实线边），Enter 发送',
+                placeholder:
+                  mode === 'plan'
+                    ? '直接说要什么（比如「写第一章」）；主编会自己排人，Enter 发送'
+                    : mode === 'pipeline'
+                      ? '写一件事，一条消息让全群按成员顺序跑完：Enter 发送'
+                      : '写下要派发的事；点成员名字选中（选中的会变实线边），Enter 发送',
                 rows: 3,
                 style: {
                   flex: 1,
@@ -1435,18 +1492,25 @@ window.__ModuleLoader__.load({
               h(Button, {
                 kind: 'primary',
                 onClick: send,
-                disabled: sending || !draft.trim() || (!pipeline && selectedIds.length === 0),
+                disabled: sending || !draft.trim() || (mode === 'manual' && selectedIds.length === 0) || (mode === 'plan' && !managerName),
                 style: { height: '34px', padding: '0 16px' },
-                title: pipeline
-                  ? `一口气跑完：按群成员顺序跑 ${members.length} 棒，上一棒的正文自动交给下一棒，中途不用你再点`
-                  : dryRun
-                    ? `演习：发给 ${selectedIds.length} 位成员，不会产生真实副作用`
-                    : `真实执行：发给 ${selectedIds.length} 位成员`,
+                title:
+                  mode === 'plan'
+                    ? managerName
+                      ? `主编编排：这句话交给 @${managerName}，它决定派给谁、按什么顺序，跑完自动把结果发回群`
+                      : '这个群还没有主编：点「设置」把某个成员选成主编'
+                    : mode === 'pipeline'
+                      ? `全员流水线：按群成员顺序跑 ${members.length} 棒，上一棒的正文自动交给下一棒`
+                      : dryRun
+                        ? `演习：发给 ${selectedIds.length} 位成员，不会产生真实副作用`
+                        : `真实执行：发给 ${selectedIds.length} 位成员`,
               }, sending
                 ? '派发中…'
-                : pipeline
-                  ? `${dryRun ? '演习流水线' : '流水线'} · ${members.length}`
-                  : `${dryRun ? '演习' : '派发'}${selectedIds.length ? ` · ${selectedIds.length}` : ''}`),
+                : mode === 'plan'
+                  ? `${dryRun ? '演习编排' : '交给主编'}`
+                  : mode === 'pipeline'
+                    ? `${dryRun ? '演习流水线' : '流水线'} · ${members.length}`
+                    : `${dryRun ? '演习' : '派发'}${selectedIds.length ? ` · ${selectedIds.length}` : ''}`),
               h(Button, {
                 onClick: sendRevise,
                 disabled: sending || selectedIds.length === 0,
