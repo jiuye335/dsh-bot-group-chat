@@ -18,6 +18,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 /** 与 package.json 的 name 保持一致（Client 侧用同一个 id 装载）。 */
 export const name = 'bot-group-chat';
@@ -56,6 +57,21 @@ const CARD_FIELD_CHARS = 700;
 const CARD_MESSAGES = 3;
 /** 一张卡渲染出来最多多少字。 */
 const CARD_TOTAL_CHARS = 2400;
+
+/**
+ * 群资料：作者把自己的 Word/txt 丢进群，Bot 用 group_doc 读。
+ *
+ * 为什么要这个：Bot 跑起来只有 http_get 加插件注册的群总线工具，**没有文件系统** ——
+ * 作者说「我把这段设定写在 Word 里」时，它既打不开也没有路径可给。所以由插件收文件、
+ * 抽正文（.docx 就地解 zip 读 word/document.xml，不引第三方库），Bot 再按段来读。
+ */
+const DOC_MAX_BYTES = 8 * 1024 * 1024;
+/** 单个资料抽出来的正文上限（超出截断，避免一份巨长的稿子吃光预算）。 */
+const DOC_MAX_CHARS = 400000;
+/** group_doc 一次返回多少字（要更多就带 offset 继续读）。 */
+const DOC_READ_CHARS = 6000;
+/** 认得的扩展名（.doc 是老的二进制格式，解不了，让作者另存为 .docx）。 */
+const DOC_EXTS = ['.docx', '.txt', '.md', '.markdown', '.json', '.csv'];
 
 /**
  * 一棒跑完却没留下任何正文时用的错误说明。
@@ -224,6 +240,8 @@ function normalizeGroup(raw) {
         charCount: Number(item.charCount) || 0,
       }))
       : [],
+    // 群资料：作者丢进来的 Word/txt，Bot 用 group_doc 读（群记录只存文件名和字数）
+    docs: Array.isArray(raw.docs) ? raw.docs.filter((doc) => doc && typeof doc === 'object').map(normalizeDoc) : [],
     messages: messages.filter((m) => m && typeof m === 'object').map(normalizeMessage),
     tasks: tasks.filter((t) => t && typeof t === 'object').map(normalizeTask),
   };
@@ -668,6 +686,7 @@ function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames
   // 有进度卡就少喂原始历史：卡里是压缩过的「已定事实」，原文留给 group_read
   const card = renderCard(group.card);
   const history = renderContext(group, members, card ? CARD_MESSAGES : CONTEXT_MESSAGES);
+  const docs = Array.isArray(group.docs) ? group.docs : [];
   const selfId = str(botId) || str(bot?.id);
   return [
     `你正在一个聊天群里工作。`,
@@ -682,11 +701,20 @@ function buildTaskPrompt({ group, members, bot, botId, text, dryRun, targetNames
       ? `${card ? '最近的群聊记录（卡里没有的细节才看这里）' : '最近的群聊记录（从旧到新）'}：\n${history}`
       : `（群里还没有别的消息）`,
     ``,
-    `【群总线】群里有专门的两个工具，成果一定要走它们，否则别人在群里看不到：`,
+    docs.length > 0
+      ? [
+          `【群资料】作者传进群的文件（要正文用 group_doc，先 action="list" 或直接 action="read" 带 name）：`,
+          ...docs.slice(0, 20).map((doc) => `- 《${doc.name}》${doc.chars} 字`),
+        ].join('\n')
+      : '',
+    `【群总线】群里有专门的几个工具，成果一定要走它们，否则别人在群里看不到：`,
     `- group_post：参数 text 放完整内容（正文/大纲/审稿意见直接贴，最多 2 万字），会自动发进群并署名你；`,
     `- group_read：想看群里前面谁写了什么就用它（默认最近 20 条）。`,
     `- group_note：更新群进度卡（设定要点 setting / 大纲进度 outline / 已完成章节 chapters / 待改要点 toFix）。`,
     `  写完一章、定下新设定、或给出关键修改意见之后，**顺手更新对应那一段**，下一棒就不用重读几万字聊天记录。`,
+    docs.length > 0
+      ? `- group_doc：作者传进群的资料（Word/txt）可以用它读：先 action="list" 看有哪些，再 action="read" 带 name 读正文（一次 6000 字，长文用 offset 接着读）。`
+      : '',
     `- 你派活给下游时，能在 task 里把上游正文贴过去就贴过去；贴不下就在 task 里写明「先用 group_read 看群里的最新正文」。`,
     `- 要调工具就直接调用；别把 <tool_code>{…}</tool_code> 或 <｜｜DSML｜｜ …> 这类调用标记写进回复正文（群里只放给人看的内容，写进去会被当成正文发出来）。`,
     round === 2
@@ -1683,6 +1711,40 @@ function makeRoutes(ctx) {
     },
     {
       kind: 'exact',
+      path: `${API_PREFIX}/group/doc`,
+      handler: async (req, res) => {
+        if (await guard(req, res, 'POST')) return;
+        try {
+          // 上传 Word 走 base64，8 MB 的文件要 11 MB 左右，这里单独把上限抬高
+          const body = await readJsonBody(req, 24 * 1024 * 1024);
+          const action = str(body.action) || 'add';
+          if (action === 'add') {
+            const result = await addDoc({
+              groupId: str(body.groupId) || str(body.id),
+              name: str(body.name),
+              base64: str(body.base64) || str(body.data),
+            });
+            ok(res, result);
+            return;
+          }
+          if (action === 'delete') {
+            const result = await deleteDoc({ groupId: str(body.groupId) || str(body.id), docId: str(body.docId) });
+            ok(res, result);
+            return;
+          }
+          if (action === 'list') {
+            const group = await resolveGroupRef({ groupId: str(body.groupId) || str(body.id) });
+            ok(res, { id: group.id, docs: group.docs ?? [] });
+            return;
+          }
+          throw httpError(400, 'INVALID_ARGS', 'action 只能是 add / delete / list');
+        } catch (e) {
+          fail(res, e);
+        }
+      },
+    },
+    {
+      kind: 'exact',
       path: `${API_PREFIX}/group/delete`,
       handler: async (req, res) => {
         if (await guard(req, res, 'POST')) return;
@@ -1749,6 +1811,7 @@ function makeRoutes(ctx) {
               card: group.card,
               archives: group.archives.slice(-20),
               archivedCount: group.messages.filter((message) => message.archived).length,
+              docs: group.docs ?? [],
             },
             members,
             messages: group.messages,
@@ -1930,8 +1993,208 @@ async function readFromGroup({ groupId, botId, limit, includeArchived }) {
   return `群「${group.name}」最近 ${lines.length} 条（从旧到新）：\n${lines.join('\n')}${footer}`;
 }
 
+// ---------------------------------------------------------------- 群资料（Word / txt）
+
+/** 每个群的资料文件放在这个目录下（跟群记录分开，删群时可以一起清）。 */
+function docsDirFor(groupId) {
+  return path.join(GROUP_HOME, 'files', str(groupId));
+}
+
+function normalizeDoc(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  return {
+    id: str(source.id, makeId('doc_')),
+    name: str(source.name, '未命名资料'),
+    file: str(source.file),
+    chars: Number(source.chars) || 0,
+    createdAt: str(source.createdAt, nowIso()),
+    addedBy: str(source.addedBy, '作者'),
+  };
+}
+
+/** 文件名只留最后一段，去掉控制字符；保留扩展名，长度收一下。 */
+function safeDocName(name) {
+  const base = path.basename(str(name, '资料').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')).trim();
+  const cleaned = base || '资料.txt';
+  const ext = path.extname(cleaned).toLowerCase();
+  const stem = cleaned.slice(0, Math.max(1, cleaned.length - ext.length)).slice(0, 60);
+  return `${stem}${ext}`;
+}
+
 /**
- * 两个工具的声明。
+ * 从 zip 里读一个条目（docx 就是个 zip，里面 word/document.xml 是正文）。
+ *
+ * 只支持 stored(0) 和 deflate(8) —— Word/WPS 存出来的就是这两种。
+ * 不引 jszip 是有意的：这个插件在 profile 里跑，多一个依赖就多一次「装不上」的机会。
+ */
+function zipEntry(buffer, wantedName) {
+  let eocd = -1;
+  const floor = Math.max(0, buffer.length - 66000);
+  for (let index = buffer.length - 22; index >= floor; index -= 1) {
+    if (buffer.readUInt32LE(index) === 0x06054b50) {
+      eocd = index;
+      break;
+    }
+  }
+  if (eocd < 0) throw httpError(400, 'BAD_DOCX', '这个文件不是标准的 docx（找不到 zip 目录）');
+  const count = buffer.readUInt16LE(eocd + 10);
+  let offset = buffer.readUInt32LE(eocd + 16);
+  for (let index = 0; index < count; index += 1) {
+    if (offset + 46 > buffer.length) break;
+    if (buffer.readUInt32LE(offset) !== 0x02014b50) break;
+    const method = buffer.readUInt16LE(offset + 10);
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const localOffset = buffer.readUInt32LE(offset + 42);
+    const entryName = buffer.toString('utf8', offset + 46, offset + 46 + nameLength);
+    if (entryName === wantedName) {
+      const localNameLength = buffer.readUInt16LE(localOffset + 26);
+      const localExtraLength = buffer.readUInt16LE(localOffset + 28);
+      const start = localOffset + 30 + localNameLength + localExtraLength;
+      const data = buffer.subarray(start, start + compressedSize);
+      if (method === 0) return data;
+      if (method === 8) return zlib.inflateRawSync(data);
+      throw httpError(400, 'BAD_DOCX', `docx 里的压缩方式不支持（${method}）`);
+    }
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  return null;
+}
+
+/** docx → 纯文本：段落换行、制表符、剥 XML、还原实体。表格里的字也在 w:p 里，能带出来。 */
+function docxToText(buffer) {
+  const xml = zipEntry(buffer, 'word/document.xml');
+  if (!xml) throw httpError(400, 'BAD_DOCX', 'docx 里没有 word/document.xml（可能不是 Word 存的）');
+  const raw = xml.toString('utf8');
+  const text = raw
+    .replace(/<w:tab[^>]*\/>/g, '\t')
+    .replace(/<w:br[^>]*\/>/g, '\n')
+    .replace(/<\/w:p>/g, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!text) throw httpError(400, 'EMPTY_DOC', '这个 docx 里没有正文文字（纯图片/扫描件读不出来，先另存成文字版）');
+  return text;
+}
+
+/** 按扩展名抽正文。.doc 是老的二进制格式，这里明确拒绝并给出办法。 */
+function extractDocText(name, buffer) {
+  const ext = path.extname(str(name)).toLowerCase();
+  if (ext === '.docx') return docxToText(buffer);
+  if (ext === '.doc') throw httpError(400, 'UNSUPPORTED_DOC', '老式 .doc 读不了 —— 在 Word 里「另存为 .docx」再发一次');
+  if (!DOC_EXTS.includes(ext)) throw httpError(400, 'UNSUPPORTED_DOC', `只认 ${DOC_EXTS.join(' / ')}`);
+  const text = buffer.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (!text) throw httpError(400, 'EMPTY_DOC', '这个文件里没有文字');
+  return text;
+}
+
+/** 把某个资料读成正文（每次都从磁盘重新抽，群记录里只存路径，不存几万字副本）。 */
+async function loadDocText(group, doc) {
+  const file = path.join(docsDirFor(group.id), doc.file || doc.name);
+  const buffer = await fs.readFile(file).catch(() => null);
+  if (!buffer) throw httpError(404, 'NO_SUCH_DOC', `资料「${doc.name}」的文件不在磁盘上了（${file}）`);
+  return extractDocText(doc.name, buffer);
+}
+
+/**
+ * 导入一份资料：收文件 → 抽正文 → 记进群 → 在群里留一条系统消息。
+ *
+ * base64 由前端读文件得到（浏览器读不了宿主的磁盘，只能把字节传上来）。
+ */
+async function addDoc({ groupId, name, base64 }) {
+  const group = await resolveGroupRef({ groupId });
+  const cleanName = safeDocName(name);
+  const ext = path.extname(cleanName).toLowerCase();
+  if (!DOC_EXTS.includes(ext) && ext !== '.doc') {
+    throw httpError(400, 'UNSUPPORTED_DOC', `只认 ${DOC_EXTS.join(' / ')}`);
+  }
+  const raw = str(base64).replace(/^data:[^,]*,/, '');
+  if (!raw) throw httpError(400, 'EMPTY_DOC', '文件内容是空的');
+  const buffer = Buffer.from(raw, 'base64');
+  if (buffer.length === 0) throw httpError(400, 'EMPTY_DOC', '文件内容是空的');
+  if (buffer.length > DOC_MAX_BYTES) {
+    throw httpError(400, 'DOC_TOO_LARGE', `文件最多 8 MB（这个 ${(buffer.length / 1024 / 1024).toFixed(1)} MB）`);
+  }
+  const text = extractDocText(cleanName, buffer);
+  const clipped = text.length > DOC_MAX_CHARS;
+  const dir = docsDirFor(group.id);
+  await fs.mkdir(dir, { recursive: true });
+  const record = normalizeDoc({ name: cleanName, chars: Math.min(text.length, DOC_MAX_CHARS), addedBy: '作者' });
+  // 落盘文件名用 record.id，避免同名覆盖（群记录里记着原始文件名）
+  record.file = `${record.id}${ext}`;
+  await fs.writeFile(path.join(dir, record.file), buffer);
+  const message = normalizeMessage({
+    role: 'system',
+    text: `已导入资料《${cleanName}》：${record.chars} 字${clipped ? '（超出 40 万字的部分没算）' : ''}。Bot 需要时用 group_doc 读。`,
+    at: nowIso(),
+  });
+  const updated = await writeGroup(group.id, (draft) => {
+    draft.docs = [...(draft.docs ?? []).filter((doc) => doc.id !== record.id), record];
+    draft.messages.push(message);
+    return draft;
+  });
+  return {
+    id: updated.id,
+    doc: record,
+    docs: updated.docs ?? [],
+    clipped,
+  };
+}
+
+/** 删掉一份资料（连磁盘上的文件）。 */
+async function deleteDoc({ groupId, docId }) {
+  const group = await resolveGroupRef({ groupId });
+  const target = (group.docs ?? []).find((doc) => doc.id === str(docId)) ?? null;
+  if (!target) throw httpError(404, 'NO_SUCH_DOC', '没有这个资料');
+  await fs.rm(path.join(docsDirFor(group.id), target.file || target.name), { force: true });
+  const updated = await writeGroup(group.id, (draft) => {
+    draft.docs = (draft.docs ?? []).filter((doc) => doc.id !== target.id);
+    return draft;
+  });
+  return { id: updated.id, deleted: target.id, docs: updated.docs ?? [] };
+}
+
+/** group_doc 的 list：列这个群有哪些资料。 */
+async function listDocs({ groupId, botId }) {
+  const group = await resolveGroupRef({ groupId, botId });
+  const docs = group.docs ?? [];
+  if (docs.length === 0) return `群「${group.name}」还没有资料（作者可以在面板上点「资料」把 Word/txt 传进来）。`;
+  const lines = docs.map((doc, index) => `${index + 1}. 《${doc.name}》${doc.chars} 字（${fmtAgo(doc.createdAt)}导入）`);
+  return `群「${group.name}」的资料（用 group_doc 带 name 读正文，一次最多 ${DOC_READ_CHARS} 字，长的用 offset 接着读）：\n${lines.join('\n')}`;
+}
+
+/** group_doc 的 read：按名字（或 id）找资料，读一段。 */
+async function readDoc({ groupId, botId, name, offset }) {
+  const group = await resolveGroupRef({ groupId, botId });
+  const wanted = str(name).trim();
+  if (!wanted) throw httpError(400, 'INVALID_ARGS', '要读哪个资料？传 name（就是 list 里书名号里那个）');
+  const docs = group.docs ?? [];
+  const found = docs.find((doc) => doc.name === wanted || doc.id === wanted)
+    ?? docs.find((doc) => doc.name.includes(wanted) || wanted.includes(path.parse(doc.name).name));
+  if (!found) {
+    throw httpError(404, 'NO_SUCH_DOC', `群里没有叫「${wanted}」的资料。现有：${docs.map((doc) => doc.name).join('、') || '（没有）'}`);
+  }
+  const text = await loadDocText(group, found);
+  const start = Math.max(0, Math.min(Math.floor(Number(offset) || 0), text.length));
+  const chunk = text.slice(start, start + DOC_READ_CHARS);
+  const end = start + chunk.length;
+  const head = `《${found.name}》第 ${start + 1}-${end} 字，共 ${text.length} 字：`;
+  const tail = end < text.length ? `\n（后面还有 ${text.length - end} 字，接着读就传 offset=${end}）` : '';
+  return `${head}\n${chunk}${tail}`;
+}
+
+
+/**
+ * 群总线工具的声明：group_post / group_read / group_note / group_doc。
  *
  * 用裸 JSON Schema 而不是 defineTool：defineTool 的 parameters 走的是「每属性声明」的 DSL，
  * 而 register() 只校验 output，参数按 JSON Schema 直接喂给模型更省事，也不用把 @deepseek-ai/dsh-tools
@@ -2018,6 +2281,39 @@ function groupBusTools() {
         });
       },
     },
+    {
+      name: 'group_doc',
+      description:
+        '读作者传进群的资料（Word 文档、txt、md 等）。你没有文件系统工具，作者写在 Word 里的设定/大纲只能从这里读。先 action="list" 看有哪些资料，再 action="read" 带 name 读正文（一次 6000 字，文章长就用 offset 接着读）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: 'list（列出资料）或 read（读正文）' },
+          name: { type: 'string', description: 'action="read" 时必填：资料名（list 里书名号里那个，也可以只给一部分）' },
+          offset: { type: 'number', description: '从第几个字开始读，默认 0；上一段末尾会告诉你下一次该传多少' },
+          groupId: { type: 'string', description: '群 id 或群名；不传就按 botId 反查' },
+          botId: { type: 'string', description: 'Bot id，用来反查它所在的群' },
+        },
+        required: ['action'],
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
+      },
+      async execute(args) {
+        const action = str(args?.action).trim() || 'list';
+        if (action === 'list') return listDocs({ groupId: str(args?.groupId), botId: str(args?.botId) });
+        if (action === 'read') {
+          return readDoc({
+            groupId: str(args?.groupId),
+            botId: str(args?.botId),
+            name: str(args?.name),
+            offset: args?.offset,
+          });
+        }
+        throw httpError(400, 'INVALID_ARGS', 'action 只能是 list / read');
+      },
+    },
   ];
 }
 
@@ -2095,6 +2391,12 @@ export {
   isDryRunStage,
   archiveOld,
   renderContext,
+  addDoc,
+  deleteDoc,
+  listDocs,
+  readDoc,
+  docxToText,
+  extractDocText,
   listBots,
   groupBusTools,
   computeManager,
