@@ -1007,7 +1007,7 @@ await check('group_post 把正文写进群、group_read 读得回来（参数也
   await assert.rejects(() => host.postToGroup({ groupId: busGroupId, text: '   ' }), /不能为空/);
 });
 
-await check('归档：写下一章时上一批自动收起来，group_read 默认读不到', async () => {
+await check('归档：只在你按「归档」时才收，派发绝不自动归档', async () => {
   const created = (await callRoute('/group/create', {
     method: 'POST',
     url: '/_dsh-bot-group-chat/group/create',
@@ -1034,24 +1034,34 @@ await check('归档：写下一章时上一批自动收起来，group_read 默�
   assert.equal(first.ok, true, JSON.stringify(first));
   await waitDone();
 
-  // 第二批：写第二章 —— 上一批应该被自动归档
+  // 第二批：写第二章 —— 不许自动归档，作者没按按钮就别动他的记录
   const second = (await callRoute('/dispatch', {
     method: 'POST',
     url: '/_dsh-bot-group-chat/dispatch',
     body: { groupId, text: '写第二章', targetIds: memberIds, dryRun: true },
   })).json();
   assert.equal(second.ok, true, JSON.stringify(second));
-  assert.ok(second.value.archived, '第二次派发应该把第一批归档');
-  assert.ok(second.value.archived.messageCount >= 2, JSON.stringify(second.value.archived));
+  assert.equal(second.value.archived ?? null, null, '派发不该顺手归档');
+
+  const beforeManual = await waitDone();
+  assert.equal(beforeManual.messages.filter((message) => message.archived).length, 0, '派发后不该有任何消息被归档');
+  assert.equal(beforeManual.group.archives.length, 0, '派发后不该出现归档记录');
+  assert.match(await host.readFromGroup({ groupId, limit: 50 }), /写第一章/, '归档前第一章必须还在上下文里');
+
+  // 作者手动按「归档」：这时候才收起来
+  const manual = (await callRoute('/group/archive', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/archive',
+    body: { groupId, action: 'now', title: '写第一章' },
+  })).json();
+  assert.equal(manual.ok, true, JSON.stringify(manual));
+  assert.ok(manual.value.archived, '手动归档应该有归档记录');
+  assert.ok(manual.value.archived.messageCount >= 2, JSON.stringify(manual.value.archived));
 
   const state = await waitDone();
-  assert.ok(state.messages.some((message) => message.archived), '第一批的消息应该标记为已归档');
+  assert.ok(state.messages.some((message) => message.archived), '归档后消息应该标记为已归档');
   assert.equal(state.group.archives.length, 1, JSON.stringify(state.group.archives));
   assert.ok(state.group.archivedCount >= 2);
-  assert.ok(
-    state.messages.some((message) => !message.archived && message.role === 'user' && message.text.includes('写第二章')),
-    '刚发的这条不该被归档',
-  );
 
   // group_read 默认读不到归档，但会说明「已归档」
   const recent = await host.readFromGroup({ groupId, limit: 50 });
@@ -1076,6 +1086,20 @@ await check('归档：写下一章时上一批自动收起来，group_read 默�
     url: '/_dsh-bot-group-chat/group/delete',
     body: { groupId },
   });
+});
+
+await check('归档只由作者触发：派发路径里不许出现 archiveOld', async () => {
+  const source = await readFile(path.join(root, 'index.js'), 'utf8');
+  const start = source.indexOf('async function dispatch(');
+  const end = source.indexOf('// ---------------------------------------------------------------- 中断');
+  assert.ok(start > 0 && end > start, '找不到 dispatch 的边界');
+  const body = source.slice(start, end);
+  assert.ok(!body.includes('archiveOld('), '派发里还在调 archiveOld —— 这就是自动归档');
+  assert.ok(!body.includes('archiveNext'), '派发里还留着 archiveNext');
+  const client = await readFile(path.join(root, 'client.js'), 'utf8');
+  assert.match(client, /const archiveNow = async/, '面板缺少手动归档入口');
+  assert.match(client, /const restoreArchives = async/, '面板缺少「取回来」入口');
+  assert.match(client, /把现在的 \$\{count\} 条记录收纳起来/, '归档前没有确认弹窗');
 });
 
 // 造一个最小的 docx：zip 里只放 word/document.xml（stored，不压缩），够验证「解 zip → 抽正文」。
