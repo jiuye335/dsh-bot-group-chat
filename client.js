@@ -789,6 +789,8 @@ window.__ModuleLoader__.load({
       const draftRef = React.useRef(null);
       const listRef = React.useRef(null);
       const activeIdRef = React.useRef(null);
+      // 「资料」按钮点开后由它弹出文件选择框
+      const fileRef = React.useRef(null);
       // 轮询回来的旧请求要用它比对，避免切群后把上一个群的数据写进来。
       activeIdRef.current = activeId;
 
@@ -927,6 +929,8 @@ window.__ModuleLoader__.load({
       const archivedMessages = allMessages.filter((message) => message.archived);
       const messages = showArchived ? allMessages : allMessages.filter((message) => !message.archived);
       const archives = detail?.group?.archives ?? [];
+      // 群资料：作者传进来的 Word/txt，Bot 用 group_doc 读
+      const docs = detail?.group?.docs ?? [];
       const runningCount = (detail?.tasks ?? []).filter((task) => task.status === 'running').length;
       const selectedIds = members.filter((m) => targets[m.id]).map((m) => m.id);
       // 主编：群设置里指定的那个；没指定时后端会按名字猜（名字里带「主编」的）
@@ -1066,8 +1070,7 @@ window.__ModuleLoader__.load({
       };
 
       // 手动归档：把现在这批记录收起来（写下一章之前也可以交给插件自动做）
-      const archiveNow = async () => {
-        if (!activeId) return;
+      const archiveNow = async () => {        if (!activeId) return;
         const payload = await api('/group/archive', { method: 'POST', body: { groupId: activeId, action: 'now' } });
         if (!payload || payload.ok === false) {
           setError(payload?.error?.message ?? '归档失败');
@@ -1079,8 +1082,51 @@ window.__ModuleLoader__.load({
         await refreshDetail(activeId);
       };
 
-      const deleteGroup = async () => {
+      // 资料：作者把自己的 Word/txt 传进群。Bot 没有文件系统，只能从这里读。
+      const importDoc = async (file) => {
+        const base64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result ?? '').replace(/^data:[^,]*,/, ''));
+          reader.onerror = () => reject(reader.error ?? new Error('读文件失败'));
+          reader.readAsDataURL(file);
+        });
+        const payload = await api('/group/doc', {
+          method: 'POST',
+          body: { groupId: activeId, action: 'add', name: file.name, base64 },
+        });
+        if (!payload || payload.ok === false) throw new Error(payload?.error?.message ?? '导入失败');
+        return payload.value;
+      };
+
+      const pickDocs = async (event) => {
+        const files = Array.from(event.target.files ?? []);
+        event.target.value = '';
+        if (files.length === 0 || !activeId) return;
+        const done = [];
+        for (const file of files) {
+          try {
+            const value = await importDoc(file);
+            done.push(`${value.doc.name}（${value.doc.chars} 字）`);
+          } catch (e) {
+            setError(`${file.name}：${errorText(e)}`);
+          }
+        }
+        if (done.length > 0) setNotice(`已导入资料：${done.join('、')} —— 跟 Bot 说一句「读一下资料」它就会用 group_doc 读`);
+        await refreshDetail(activeId);
+      };
+
+      const removeDoc = async (docId) => {
         if (!activeId) return;
+        try {
+          await api('/group/doc', { method: 'POST', body: { groupId: activeId, action: 'delete', docId } });
+          setNotice('资料已删除');
+          await refreshDetail(activeId);
+        } catch (e) {
+          setError(errorText(e));
+        }
+      };
+
+      const deleteGroup = async () => {        if (!activeId) return;
         const current = groups.find((g) => g.id === activeId);
         if (!window.confirm(`删除群「${current?.name ?? ''}」？（只是解散这个群，Bot 不会被删）`)) return;
         try {
@@ -1229,6 +1275,7 @@ window.__ModuleLoader__.load({
               members.length > 8 ? h('span', { style: { fontSize: '11px', color: T.text3 } }, `+${members.length - 8}`) : null,
             ),
             h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '6px' } },
+              h(Button, { onClick: () => fileRef.current?.click(), title: '把 Word/txt 传进群，Bot 就能用 group_doc 读你的设定或旧稿' }, '资料'),
               h(Button, { onClick: archiveNow, title: '把现在的记录打包归档，后面的 Bot 不再重读它们（进度卡还在）' }, '归档'),
               h(Button, { onClick: () => setDialog({ mode: 'members' }), title: '增减成员' }, '成员'),
               h(Button, { onClick: clearGroup, title: '清空消息' }, '清空'),
@@ -1237,6 +1284,65 @@ window.__ModuleLoader__.load({
           ),
           // 进度卡：Bot 的「压缩版上下文」，人也能改
           h(CardStrip, { card: detail?.group?.card, onEdit: () => setDialog({ mode: 'card' }) }),
+          // 资料条：作者传进来的 Word/txt（Bot 没有文件系统，只能从这里读）
+          docs.length > 0
+            ? h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                  padding: '6px 14px',
+                  fontSize: '11px',
+                  color: T.text3,
+                  borderBottom: `1px solid ${T.border}`,
+                  background: T.l1,
+                },
+              },
+              h('span', null, `资料 ${docs.length} 份：`),
+              docs.slice(0, 6).map((doc) =>
+                h(
+                  'span',
+                  {
+                    key: doc.id,
+                    style: {
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      padding: '1px 6px',
+                      borderRadius: T.radiusSm,
+                      border: `1px solid ${T.border}`,
+                      color: T.text2,
+                    },
+                    title: `${doc.chars} 字 · ${fmtTime(doc.createdAt)} 导入`,
+                  },
+                  `《${doc.name}》${doc.chars} 字`,
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => removeDoc(doc.id),
+                      title: '从群里删掉这份资料（磁盘上的文件也删）',
+                      style: { border: 'none', background: 'transparent', color: T.text3, cursor: 'pointer', fontSize: '11px', padding: '0 2px' },
+                    },
+                    '×',
+                  ),
+                ),
+              ),
+              docs.length > 6 ? h('span', null, `…等 ${docs.length} 份`) : null,
+            )
+            : null,
+          // 隐藏的文件选择框（点「资料」按钮时弹出来）
+          h('input', {
+            ref: fileRef,
+            type: 'file',
+            multiple: true,
+            accept: '.docx,.txt,.md,.markdown,.json,.csv,.doc',
+            style: { display: 'none' },
+            onChange: pickDocs,
+          }),
           // 归档条：上一批（比如上一章）已经收起来了，不占 Bot 的上下文
           archives.length > 0
             ? h(
