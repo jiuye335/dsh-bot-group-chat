@@ -1057,11 +1057,16 @@ await check('归档：只在你按「归档」时才收，派发绝不自动归�
   assert.equal(manual.ok, true, JSON.stringify(manual));
   assert.ok(manual.value.archived, '手动归档应该有归档记录');
   assert.ok(manual.value.archived.messageCount >= 2, JSON.stringify(manual.value.archived));
+  // 群成员是真实 Bot：应该挑出「设定库」（名字/职责里有"设定"）来提炼关键点
+  assert.equal(manual.value.digest?.botName, '设定库', JSON.stringify(manual.value.digest));
 
   const state = await waitDone();
   assert.ok(state.messages.some((message) => message.archived), '归档后消息应该标记为已归档');
   assert.equal(state.group.archives.length, 1, JSON.stringify(state.group.archives));
   assert.ok(state.group.archivedCount >= 2);
+  // 提炼任务用的是假 bot_run（没有 run id、没有正文）：必须老老实实标失败，不能一直挂着 pending
+  assert.equal(state.group.archives[0].digestStatus, 'failed', JSON.stringify(state.group.archives[0]));
+  assert.ok(state.tasks.every((task) => task.status !== 'running' && task.status !== 'queued'), '提炼任务不该还挂着');
 
   // group_read 默认读不到归档，但会说明「已归档」
   const recent = await host.readFromGroup({ groupId, limit: 50 });
@@ -1080,6 +1085,145 @@ await check('归档：只在你按「归档」时才收，派发绝不自动归�
   const afterRestore = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${groupId}` })).json().value;
   assert.equal(afterRestore.messages.filter((message) => message.archived).length, 0);
   assert.equal(afterRestore.group.archives.length, 0);
+
+  await callRoute('/group/delete', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/delete',
+    body: { groupId },
+  });
+});
+
+await check('归档会提炼关键点，之后每一棒都带着它', async () => {
+  // 挑人：优先「设定库 / 大纲」，其次主编，最后第一个活着的
+  assert.equal(
+    host.pickDigestBot([
+      { id: 'b1', name: '码字', role: '写正文' },
+      { id: 'b2', name: '设定库', role: '世界观与设定' },
+    ])?.name,
+    '设定库',
+  );
+  assert.equal(host.pickDigestBot([]), null);
+
+  // 提示词：四段 + 原文 + 署名
+  const prompt = host.buildDigestPrompt({
+    group: { name: '末世群' },
+    bot: { name: '设定库' },
+    batch: [
+      { role: 'user', text: '写第一章' },
+      { role: 'bot', botName: '码字', text: '沈渊听见了神音。' },
+    ],
+  });
+  for (const section of ['【伏笔与谜团】', '【新定下的设定】', '【人物状态变化】', '【下一章要接的】']) {
+    assert.match(prompt, new RegExp(section), `提示词缺 ${section}`);
+  }
+  assert.match(prompt, /沈渊听见了神音/);
+  assert.match(prompt, /【作者】写第一章/);
+
+  // 渲染：没摘要返回空串；有摘要要带标题和正文
+  assert.equal(host.renderArchiveDigests({ archives: [] }), '');
+  assert.equal(host.renderArchiveDigests({ archives: [{ id: 'a1', title: '空', digest: '' }] }), '');
+  const rendered = host.renderArchiveDigests({
+    archives: [{ id: 'a1', title: '写第一章', digest: '· 沈渊听见了神音\n· 陆川还不知情' }],
+  });
+  assert.match(rendered, /【已归档章节的关键点】/);
+  assert.match(rendered, /沈渊听见了神音/);
+
+  // 端到端：归档记录里的摘要，必须在下一棒的任务文本里
+  const created = (await callRoute('/group/create', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/create',
+    body: { name: '关键点测试群', memberIds: [memberIds[0]] },
+  })).json();
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const groupId = created.value.id;
+  const file = path.join(dataDir, 'groups', `${groupId}.json`);
+  const raw = JSON.parse(await readFile(file, 'utf8'));
+  const at = new Date().toISOString();
+  raw.messages.push(
+    { id: 'm_dg1', role: 'user', text: '写第一章', at },
+    { id: 'm_dg2', role: 'bot', botId: memberIds[0], botName: '码字', text: '沈渊听见了神音。', at },
+  );
+  await writeFile(file, JSON.stringify(raw, null, 2));
+  // digest: false —— 这一条用例自己造摘要，避免后台提炼任务和文件写入赛跑
+  const archived = (await callRoute('/group/archive', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/archive',
+    body: { groupId, action: 'now', title: '写第一章', digest: false },
+  })).json();
+  assert.equal(archived.ok, true, JSON.stringify(archived));
+  assert.ok(archived.value.archived, '应该有归档记录');
+  const withDigest = JSON.parse(await readFile(file, 'utf8'));
+  withDigest.archives[withDigest.archives.length - 1].digest = '· 沈渊能听见神音，每次动用会掉理智\n· 陆川还不知情';
+  await writeFile(file, JSON.stringify(withDigest, null, 2));
+
+  const before = toolCalls.length;
+  const dispatched = (await callRoute('/dispatch', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/dispatch',
+    body: { groupId, text: '写第二章', targetIds: [memberIds[0]], dryRun: true },
+  })).json();
+  assert.equal(dispatched.ok, true, JSON.stringify(dispatched));
+  for (let attempt = 0; attempt < 60 && toolCalls.length === before; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const task = String(toolCalls.slice(before).find((item) => item.name === 'bot_run')?.args?.task ?? '');
+  assert.match(task, /【已归档章节的关键点】/, '归档摘要没有进任务提示');
+  assert.match(task, /沈渊能听见神音/, `摘要正文没带进去：${task.slice(0, 200)}`);
+
+  await callRoute('/group/delete', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/delete',
+    body: { groupId },
+  });
+});
+
+await check('补提炼：给已经归档的批次重新生成关键点', async () => {
+  const created = (await callRoute('/group/create', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/create',
+    body: { name: '补提炼测试群', memberIds: [memberIds[0]] },
+  })).json();
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const groupId = created.value.id;
+  const file = path.join(dataDir, 'groups', `${groupId}.json`);
+  const raw = JSON.parse(await readFile(file, 'utf8'));
+  const at = new Date().toISOString();
+  raw.messages.push(
+    { id: 'm_bk1', role: 'user', text: '写第一章', at },
+    { id: 'm_bk2', role: 'bot', botId: memberIds[0], botName: '码字', text: '沈渊听见了神音。', at },
+  );
+  await writeFile(file, JSON.stringify(raw, null, 2));
+  const archived = (await callRoute('/group/archive', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/archive',
+    body: { groupId, action: 'now', title: '写第一章', digest: false },
+  })).json();
+  assert.ok(archived.value.archived, JSON.stringify(archived.value));
+  const archiveId = archived.value.archived.id;
+
+  const again = (await callRoute('/group/archive', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/archive',
+    body: { groupId, action: 'digest', archiveId },
+  })).json();
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.ok(again.value.digest?.taskId, JSON.stringify(again.value));
+  assert.equal(again.value.archiveId, archiveId);
+
+  // 假 bot_run 没有正文：提炼必须落成 failed，不能一直挂着 pending
+  let status = '';
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    const state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${groupId}` })).json().value;
+    const record = (state.group.archives ?? []).find((item) => item.id === archiveId);
+    status = record?.digestStatus ?? '';
+    if (status && status !== 'pending') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(status, 'failed', `提炼状态不对：${status}`);
+
+  const client = await readFile(path.join(root, 'client.js'), 'utf8');
+  assert.match(client, /action: 'digest',/, '面板没有「补提炼」的调用');
+  assert.match(client, /const digestNow = async/, '面板没有「提炼」入口');
 
   await callRoute('/group/delete', {
     method: 'POST',
