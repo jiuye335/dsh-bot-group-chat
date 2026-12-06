@@ -1073,12 +1073,9 @@ window.__ModuleLoader__.load({
 
       // 手动归档：把现在这批记录收起来（写下一章之前也可以交给插件自动做）
       const archiveNow = async () => {        if (!activeId) return;
-        const payload = await api('/group/archive', { method: 'POST', body: { groupId: activeId, action: 'now' } });
-        if (!payload || payload.ok === false) {
-          setError(payload?.error?.message ?? '归档失败');
-          return;
-        }
-        const record = payload.value?.archived;
+        // api() 已经把 { ok, value } 里的 value 拆出来了，所以这里拿到的就是 { archived }。
+        const result = await api('/group/archive', { method: 'POST', body: { groupId: activeId, action: 'now' } });
+        const record = result?.archived;
         setNotice(record ? `已归档 ${record.messageCount} 条（${record.title}）—— 后面的 Bot 不会再读它们` : '没有新内容需要归档');
         setShowArchived(false);
         await refreshDetail(activeId);
@@ -1092,12 +1089,13 @@ window.__ModuleLoader__.load({
           reader.onerror = () => reject(reader.error ?? new Error('读文件失败'));
           reader.readAsDataURL(file);
         });
-        const payload = await api('/group/doc', {
+        // api() 已经把 { ok, value } 里的 value 拆出来了，所以这里拿到的就是 { doc, docs }。
+        const result = await api('/group/doc', {
           method: 'POST',
           body: { groupId: activeId, action: 'add', name: file.name, base64 },
         });
-        if (!payload || payload.ok === false) throw new Error(payload?.error?.message ?? '导入失败');
-        return payload.value;
+        if (!result || !result.doc) throw new Error('导入失败：服务端没有返回资料信息');
+        return result;
       };
 
       // 拖进来 / 点「资料」选进来，走同一条路：都变成群资料，Bot 用 group_doc 读。
