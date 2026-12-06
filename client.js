@@ -782,6 +782,8 @@ window.__ModuleLoader__.load({
       const [dialog, setDialog] = React.useState(null);
       // 归档：默认不显示（那批记录不再进 Bot 的上下文），点一下能翻出来看
       const [showArchived, setShowArchived] = React.useState(false);
+      // 归档时提炼出来的「关键点」：默认收起，展开能看伏笔/设定/人物状态
+      const [showDigests, setShowDigests] = React.useState(false);
       const [voiceState, setVoiceState] = React.useState(() => voicePluginState());
       // 派发成功后的一行确认（"已派发给 @A、@B"）：服务端回了谁被执行，就照实说，几秒后自己消失。
       const [notice, setNotice] = React.useState(''); // idle | recording | busy
@@ -931,6 +933,9 @@ window.__ModuleLoader__.load({
       const archivedMessages = allMessages.filter((message) => message.archived);
       const messages = showArchived ? allMessages : allMessages.filter((message) => !message.archived);
       const archives = detail?.group?.archives ?? [];
+      // 关键点：归档时让一个 Bot 提炼的短清单（原文沉底，这些一直跟着任务走）
+      const digestRecords = archives.filter((item) => item.digest);
+      const digestPending = archives.filter((item) => item.digestStatus === 'pending').length;
       // 群资料：作者传进来的 Word/txt，Bot 用 group_doc 读
       const docs = detail?.group?.docs ?? [];
       const runningCount = (detail?.tasks ?? []).filter((task) => task.status === 'running').length;
@@ -1079,9 +1084,32 @@ window.__ModuleLoader__.load({
         // api() 已经把 { ok, value } 里的 value 拆出来了，所以这里拿到的就是 { archived }。
         const result = await api('/group/archive', { method: 'POST', body: { groupId: activeId, action: 'now' } });
         const record = result?.archived;
-        setNotice(record ? `已归档 ${record.messageCount} 条（${record.title}）—— 后面的 Bot 不会再读它们` : '没有新内容需要归档');
+        const digester = result?.digest?.botName;
+        if (!record) {
+          setNotice('没有新内容需要归档');
+        } else if (digester) {
+          setNotice(`已归档 ${record.messageCount} 条（${record.title}）—— 正在让 @${digester} 提炼关键点，稍后点「关键点」就能看到`);
+        } else {
+          setNotice(`已归档 ${record.messageCount} 条（${record.title}）—— 后面的 Bot 不会再读它们`);
+        }
         setShowArchived(false);
         await refreshDetail(activeId);
+      };
+
+      // 补提炼：给已经归档的一批生成关键点（升级前归档的、或者上次提炼失败的）
+      const digestNow = async (archiveId) => {
+        if (!activeId) return;
+        try {
+          const result = await api('/group/archive', {
+            method: 'POST',
+            body: { groupId: activeId, action: 'digest', ...(archiveId ? { archiveId } : {}) },
+          });
+          setShowDigests(true);
+          setNotice(result?.digest?.botName ? `正在让 @${result.digest.botName} 提炼关键点…` : '已开始提炼关键点');
+          await refreshDetail(activeId);
+        } catch (e) {
+          setError(errorText(e));
+        }
       };
 
       // 把归档取回来：作者后悔了，或者想接着改上一批
@@ -1395,8 +1423,48 @@ window.__ModuleLoader__.load({
                 },
               },
               h('span', { style: { flex: 1 } }, `已归档 ${archives.length} 批 · ${archivedMessages.length} 条（最近：${archives[archives.length - 1]?.title ?? ''}）`),
+              digestRecords.length > 0
+                ? h(Button, { onClick: () => setShowDigests((value) => !value), title: '归档时提炼的关键点：伏笔、设定、人物状态 —— 之后每一棒都会带上它' }, showDigests ? '收起关键点' : `关键点 ${digestRecords.length}`)
+                : digestPending > 0
+                  ? h('span', { style: { color: T.text3 } }, '关键点提炼中…')
+                  : h(Button, { onClick: () => digestNow(null), title: '让一个 Bot 读这批记录，提炼出伏笔、设定、人物状态' }, '提炼关键点'),
               h(Button, { onClick: () => setShowArchived((value) => !value), title: '归档只是不进上下文，原文还在' }, showArchived ? '收起归档' : '看一眼'),
               h(Button, { onClick: restoreArchives, title: '把归档取回来：Bot 又会读到它们（会多花上下文）' }, '取回来'),
+            )
+            : null,
+          // 关键点面板：归档时提炼出来的短清单，展开就能看
+          showDigests && archives.length > 0
+            ? h(
+              'div',
+              {
+                style: {
+                  padding: '8px 14px',
+                  borderBottom: `1px solid ${T.border}`,
+                  background: T.l1,
+                  maxHeight: '260px',
+                  overflowY: 'auto',
+                  fontSize: '12px',
+                  color: T.text2,
+                  lineHeight: 1.6,
+                },
+              },
+              archives.slice(-6).map((item) =>
+                h(
+                  'div',
+                  { key: item.id, style: { marginBottom: '10px' } },
+                  h('div', { style: { color: T.text3, fontSize: '11px', marginBottom: '4px' } }, `【${item.title}】${item.digestBot ? ` 由 ${item.digestBot} 提炼` : ''}`),
+                  item.digest
+                    ? h('div', { style: { whiteSpace: 'pre-wrap' } }, item.digest)
+                    : h(
+                      'div',
+                      { style: { display: 'flex', alignItems: 'center', gap: '8px', color: T.text3 } },
+                      h('span', null, item.digestStatus === 'pending' ? '提炼中…' : item.digestError ? `没提炼成：${item.digestError}` : '这一批还没有关键点'),
+                      item.digestStatus === 'pending'
+                        ? null
+                        : h(Button, { onClick: () => digestNow(item.id), title: '让一个 Bot 读这一批，提炼关键点' }, '提炼'),
+                    ),
+                ),
+              ),
             )
             : null,
           // 消息区
