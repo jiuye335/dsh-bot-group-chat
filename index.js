@@ -214,9 +214,56 @@ function normalizeGroup(raw) {
     updatedAt: str(raw.updatedAt, nowIso()),
     // 进度卡是「替 Bot 省上下文」的那张纸；老群没有就是四段空文本
     card: normalizeCard(raw.card),
+    // 归档：写完一章就把它那批记录收起来，后面的 Bot 不再重读
+    archives: Array.isArray(raw.archives)
+      ? raw.archives.filter((item) => item && typeof item === 'object').map((item) => ({
+        id: str(item.id, makeId('arc_')),
+        title: str(item.title, '未命名批次'),
+        createdAt: str(item.createdAt, nowIso()),
+        messageCount: Number(item.messageCount) || 0,
+        charCount: Number(item.charCount) || 0,
+      }))
+      : [],
     messages: messages.filter((m) => m && typeof m === 'object').map(normalizeMessage),
     tasks: tasks.filter((t) => t && typeof t === 'object').map(normalizeTask),
   };
+}
+
+/**
+ * 把「当前还没归档的消息」打包成一批归档。
+ *
+ * 目的：写完第一章、开始写第二章时，第一章那几万字没必要再喂给每个 Bot。
+ * 归档不等于删除 —— 记录还在群里（面板上能翻），只是不再进任务上下文、group_read 默认也读不到。
+ */
+function archiveOld(group, { title } = {}) {
+  const fresh = group.messages.filter((message) => !message.archived);
+  if (fresh.length === 0) return null;
+  const id = makeId('arc_');
+  const charCount = fresh.reduce((sum, message) => sum + String(message.text ?? '').length, 0);
+  for (const message of group.messages) {
+    if (message.archived) continue;
+    message.archived = true;
+    message.archiveId = id;
+  }
+  // 已结束的任务一起归档；还在跑的不动
+  for (const task of group.tasks) {
+    if (task.archived) continue;
+    if (!['done', 'failed', 'skipped', 'cancelled'].includes(task.status)) continue;
+    task.archived = true;
+    task.archiveId = id;
+  }
+  group.archives = Array.isArray(group.archives) ? group.archives : [];
+  const record = {
+    id,
+    title: clampText(str(title).trim() || `第 ${group.archives.length + 1} 批`, 60),
+    createdAt: nowIso(),
+    messageCount: fresh.length,
+    charCount,
+  };
+  group.archives.push(record);
+  // 归档记录也不能无限涨
+  if (group.archives.length > 40) group.archives.splice(0, group.archives.length - 40);
+  return record;
 }
 
 function normalizeCard(raw) {
@@ -281,6 +328,8 @@ function normalizeMessage(raw) {
     ...(typeof raw.via === 'string' ? { via: raw.via } : {}),
     ...(typeof raw.runId === 'string' ? { runId: raw.runId } : {}),
     ...(raw.pending === true ? { pending: true } : {}),
+    // 归档标记：存着原文，但不再进任务上下文、group_read 默认也不读
+    ...(raw.archived === true ? { archived: true, archiveId: str(raw.archiveId) } : {}),
   };
 }
 
@@ -303,6 +352,7 @@ function normalizeTask(raw) {
     ...(typeof raw.runId === 'string' ? { runId: raw.runId } : {}),
     // 主编编排里，这一棒具体要干什么（不是用户原话，而是主编写的任务）
     ...(typeof raw.instruction === 'string' && raw.instruction ? { instruction: raw.instruction } : {}),
+    ...(raw.archived === true ? { archived: true, archiveId: str(raw.archiveId) } : {}),
   };
 }
 
@@ -601,6 +651,8 @@ async function runBotTask(ctx, { botId, task, dryRun }) {
 function renderContext(group, members, limit = CONTEXT_MESSAGES) {
   const nameOf = (botId) => members.find((m) => m.id === botId)?.name ?? botId;
   const lines = group.messages
+    // 归档过的记录不再进上下文：这正是「写第二章时别再把第一章读一遍」的地方
+    .filter((message) => !message.archived)
     .filter((message) => message.role === 'user' || (message.role === 'bot' && !message.pending))
     .slice(-limit)
     .map((message) => {
@@ -875,7 +927,7 @@ async function runPlan(ctx, { groupId, group, members, planTask, prompt, dryRun,
 /**
  * 派发：立刻落库并返回，真正的执行在后台跑，跑完回填成群里的一条发言。
  */
-async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode, plan }) {
+async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode, plan, archive }) {
   // 派发正文的上限就按"一整章小说"来：正常章节 3000–10000 字，给到 2 万字足够，
   // 再长也不该在派发这一步被悄悄截断（截断会让 bot 拿到半截原文还照写）。
   const prompt = clampText(text, 20000);
@@ -889,6 +941,16 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
     const bot = bots.find((b) => b.id === id);
     return bot ? { ...bot, missing: false } : { id, name: id, role: '', missing: true };
   });
+
+  // 新的一批开工（比如「写第二章」）：把上一批打包归档，后面的 Bot 不用再重读第一章。
+  // 改稿不归档（它要读的正是上一轮的意见）；上一批什么也没跑成时也不归档（别把还没用的记录藏起来）。
+  const hasFinishedBatch = group.tasks.some(
+    (task) => !task.archived && ['done', 'failed', 'skipped', 'cancelled'].includes(task.status),
+  );
+  const archiveNext = archive !== false && mode !== 'revise' && hasFinishedBatch;
+  const lastUser = [...group.messages].reverse().find((m) => m.role === 'user' && !m.archived);
+  const archiveTitle = lastUser ? clampText(String(lastUser.text ?? '').trim(), 40) : '';
+  let archivedBatch = null;
 
   // 主编编排：只把这句话交给主编，由它决定派给谁、按什么顺序。
   if (plan === true) {
@@ -919,6 +981,7 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
       pending: true,
     });
     const fresh = await writeGroup(groupId, (g) => {
+      if (archiveNext) archivedBatch = archiveOld(g, { title: archiveTitle });
       g.messages.push(userMessage, bubble);
       g.tasks.push(planTask);
       return g;
@@ -941,6 +1004,7 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
       plan: true,
       manager: { id: manager.id, name: manager.name },
       round: mode === 'revise' ? 2 : 1,
+      archived: archivedBatch,
     };
   }
 
@@ -996,6 +1060,7 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
   // 注意：这里要拿 writeGroup 返回的「写过之后」的群，
   // 否则拼进任务提示的历史里会漏掉刚发出去的这条消息。
   const fresh = await writeGroup(groupId, (g) => {
+    if (archiveNext) archivedBatch = archiveOld(g, { title: archiveTitle });
     g.messages.push(userMessage, ...botMessages);
     g.tasks.push(...tasks);
     return g;
@@ -1017,7 +1082,15 @@ async function dispatch(ctx, { groupId, text, targetIds, dryRun, pipeline, mode,
       reason: group.memberIds.includes(id) ? '这个 Bot 已经不存在了' : '不在群成员里',
     }));
 
-  return { messageId: userMessage.id, taskIds: tasks.map((t) => t.id), targets: dispatched, skipped, pipeline: pipelineMode, round };
+  return {
+    messageId: userMessage.id,
+    taskIds: tasks.map((t) => t.id),
+    targets: dispatched,
+    skipped,
+    pipeline: pipelineMode,
+    round,
+    archived: archivedBatch,
+  };
 }
 
 // ---------------------------------------------------------------- 中断
@@ -1566,6 +1639,50 @@ function makeRoutes(ctx) {
     },
     {
       kind: 'exact',
+      path: `${API_PREFIX}/group/archive`,
+      handler: async (req, res) => {
+        if (await guard(req, res, 'POST')) return;
+        try {
+          const body = await readJsonBody(req);
+          const groupId = str(body.groupId);
+          if (!/^g_[a-z0-9]{4,40}$/.test(groupId)) throw httpError(400, 'INVALID_ARGS', 'groupId 不合法');
+          const action = str(body.action) || 'now';
+          if (action === 'restore') {
+            // 反悔：把某一批（或全部）放回来，重新进上下文
+            const archiveId = str(body.archiveId);
+            const updated = await writeGroup(groupId, (g) => {
+              for (const message of g.messages) {
+                if (!message.archived) continue;
+                if (archiveId && message.archiveId !== archiveId) continue;
+                delete message.archived;
+                delete message.archiveId;
+              }
+              for (const task of g.tasks) {
+                if (!task.archived) continue;
+                if (archiveId && task.archiveId !== archiveId) continue;
+                delete task.archived;
+                delete task.archiveId;
+              }
+              g.archives = (g.archives ?? []).filter((item) => (archiveId ? item.id !== archiveId : false));
+              return g;
+            });
+            ok(res, { id: updated.id, restored: archiveId || 'all', archives: updated.archives });
+            return;
+          }
+          if (action !== 'now') throw httpError(400, 'INVALID_ARGS', 'action 只能是 now / restore');
+          let record = null;
+          const updated = await writeGroup(groupId, (g) => {
+            record = archiveOld(g, { title: str(body.title) });
+            return g;
+          });
+          ok(res, { id: updated.id, archived: record, archives: updated.archives });
+        } catch (e) {
+          fail(res, e);
+        }
+      },
+    },
+    {
+      kind: 'exact',
       path: `${API_PREFIX}/group/delete`,
       handler: async (req, res) => {
         if (await guard(req, res, 'POST')) return;
@@ -1630,6 +1747,8 @@ function makeRoutes(ctx) {
               managerName: manager?.name ?? '',
               createdAt: group.createdAt,
               card: group.card,
+              archives: group.archives.slice(-20),
+              archivedCount: group.messages.filter((message) => message.archived).length,
             },
             members,
             messages: group.messages,
@@ -1655,6 +1774,7 @@ function makeRoutes(ctx) {
             pipeline: body.pipeline === true,
             plan: body.plan === true,
             mode: str(body.mode),
+            archive: body.archive !== false,
           });
           ok(res, value);
         } catch (e) {
@@ -1783,22 +1903,31 @@ async function updateCard({ groupId, botId, section, text, append, card }) {
   return `已更新群「${group.name}」的进度卡（${names}，作者 ${author || '作者'}）。当前：${head}`;
 }
 
-/** group_read 的实现：把最近的群消息读成一段纯文本。 */
-async function readFromGroup({ groupId, botId, limit }) {
+/** group_read 的实现：把最近的群消息读成一段纯文本（归档的默认不读）。 */
+async function readFromGroup({ groupId, botId, limit, includeArchived }) {
   const group = await resolveGroupRef({ groupId, botId });
   const wanted = Number(limit);
   const max = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.floor(wanted), BUS_MAX_READ) : 20;
   const bots = await listBots(true).catch(() => []);
   const nameOf = (id) => bots.find((bot) => bot.id === id)?.name ?? (id || '未知');
-  const picked = group.messages.slice(-max);
-  if (picked.length === 0) return `群「${group.name}」还没有任何消息。`;
+  const archivedCount = group.messages.filter((message) => message.archived).length;
+  const pool = includeArchived === true ? group.messages : group.messages.filter((message) => !message.archived);
+  const picked = pool.slice(-max);
+  if (picked.length === 0) {
+    return archivedCount > 0
+      ? `群「${group.name}」最近的 ${archivedCount} 条消息都已归档（写下一章时不用再重读它们）。真要翻旧账，把 includeArchived 传 true。`
+      : `群「${group.name}」还没有任何消息。`;
+  }
   const lines = picked.map((message) => {
     const who = message.role === 'user' ? '作者' : message.botName || nameOf(message.botId);
     const via = message.via ? `（${message.via} 派）` : '';
     const body = message.pending ? '（还在跑…）' : message.text;
     return `【${who}${via}】${clampText(body, CONTEXT_CHARS)}`;
   });
-  return `群「${group.name}」最近 ${lines.length} 条（从旧到新）：\n${lines.join('\n')}`;
+  const footer = archivedCount > 0 && includeArchived !== true
+    ? `\n（另有 ${archivedCount} 条更早的记录已归档，不用读；真要翻旧账再传 includeArchived）`
+    : '';
+  return `群「${group.name}」最近 ${lines.length} 条（从旧到新）：\n${lines.join('\n')}${footer}`;
 }
 
 /**
@@ -1834,13 +1963,14 @@ function groupBusTools() {
     {
       name: 'group_read',
       description:
-        '读本 Bot 所在群最近的消息（谁说了什么、上一棒的产物）。派下一棒之前先看一眼，别重复劳动，也别编造没写过的东西。',
+        '读本 Bot 所在群最近的消息（谁说了什么、上一棒的产物）。派下一棒之前先看一眼，别重复劳动，也别编造没写过的东西。归档过的旧批次默认不读（写新一章时不用重读上一章），真要翻旧账再传 includeArchived。',
       parameters: {
         type: 'object',
         properties: {
           groupId: { type: 'string', description: '群 id 或群名；不传就按 botId 反查' },
           botId: { type: 'string', description: 'Bot id，用来反查它所在的群' },
           limit: { type: 'number', description: '读最近多少条，默认 20，最多 100' },
+          includeArchived: { type: 'boolean', description: '连已归档的旧批次一起读（默认 false；写新一章时别传）' },
         },
       },
       output: {
@@ -1848,7 +1978,12 @@ function groupBusTools() {
         render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
       },
       async execute(args) {
-        return readFromGroup({ groupId: str(args?.groupId), botId: str(args?.botId), limit: args?.limit });
+        return readFromGroup({
+          groupId: str(args?.groupId),
+          botId: str(args?.botId),
+          limit: args?.limit,
+          includeArchived: args?.includeArchived === true,
+        });
       },
     },
     {
@@ -1958,6 +2093,8 @@ export {
   hasCardContent,
   stripToolMarkup,
   isDryRunStage,
+  archiveOld,
+  renderContext,
   listBots,
   groupBusTools,
   computeManager,
