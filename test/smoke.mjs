@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
-import { readFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const root = path.dirname(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')));
@@ -998,6 +998,98 @@ await check('group_post 把正文写进群、group_read 读得回来（参数也
 
   // 空正文要拒绝（不然群里会多出一堆空气泡）
   await assert.rejects(() => host.postToGroup({ groupId: busGroupId, text: '   ' }), /不能为空/);
+});
+
+await check('空回答判失败：只吐工具标记的那一棒标失败，后面的棒跳过', async () => {
+  // 先钉住判定规则本身：读得到运行记录、没正文、也没走 group_post → 算白跑
+  assert.equal(host.isDryRunStage({ cancelled: false, error: '', reply: '', posted: false, runFound: true }), true);
+  assert.equal(host.isDryRunStage({ cancelled: false, error: '', reply: '', posted: true, runFound: true }), false);
+  assert.equal(host.isDryRunStage({ cancelled: false, error: '', reply: '有正文', posted: false, runFound: true }), false);
+  assert.equal(host.isDryRunStage({ cancelled: false, error: '', reply: '', posted: false, runFound: false }), false);
+  assert.equal(host.isDryRunStage({ cancelled: false, error: '炸了', reply: '', posted: false, runFound: true }), false);
+
+  // 再造一个假 Bot 家目录：两个成员 + 一条「llm 只吐了工具标记」的运行记录
+  const botHome = await mkdtemp(path.join(os.tmpdir(), 'bot-group-home-'));
+  const runDir = path.join(botHome, 'runs', '2026', '12');
+  await mkdir(runDir, { recursive: true });
+  await writeFile(
+    path.join(runDir, 'run_markup01.json'),
+    JSON.stringify({
+      id: 'run_markup01',
+      status: 'success',
+      steps: [
+        { index: 0, kind: 'llm', durationMs: 900, result: { output: '<tool_code>\n{"tool": "group_read"}\n</tool_code>' } },
+        { index: 1, kind: 'tool', name: 'group_read', args: {}, result: '', durationMs: 10 },
+      ],
+    }),
+    'utf8',
+  );
+  const fakeMembers = [['bot_markup1', '假甲'], ['bot_markup2', '假乙']];
+  for (const [id, name] of fakeMembers) {
+    await mkdir(path.join(botHome, 'bots', id), { recursive: true });
+    await writeFile(
+      path.join(botHome, 'bots', id, 'identity.json'),
+      JSON.stringify({ id, name, role: '测试用的假 Bot', workspace: '' }),
+      'utf8',
+    );
+  }
+
+  // 把 BOT_HOME 换到临时目录（最后一条用例了，不影响前面的真实 Bot 断言）
+  host.apply(fakeCtx, { dataDir, botHome });
+  await host.listBots(true);
+
+  const created = (await callRoute('/group/create', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/create',
+    body: { name: '空回答测试群', memberIds: fakeMembers.map(([id]) => id) },
+  })).json();
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const groupId = created.value.id;
+
+  // 假 bot_run 回一份带 run id 的报告，那个 run 的正文只有工具标记
+  const original = fakeCtx.tools.call;
+  fakeCtx.tools.call = async () => 'run run_markup01 · success · 910ms · ¥0.0001';
+  try {
+    const dispatched = (await callRoute('/dispatch', {
+      method: 'POST',
+      url: '/_dsh-bot-group-chat/dispatch',
+      body: {
+        groupId,
+        text: '写第一章',
+        targetIds: fakeMembers.map(([id]) => id),
+        dryRun: true,
+        pipeline: true,
+      },
+    })).json();
+    assert.equal(dispatched.ok, true, JSON.stringify(dispatched));
+
+    // 等后台跑完（第一棒判失败后流水线会停，第二棒应停在「跳过」）
+    let state = null;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      state = (await callRoute('/state', { url: `/_dsh-bot-group-chat/state?id=${groupId}` })).json().value;
+      const busy = state.tasks.some((task) => task.status === 'running' || task.status === 'queued');
+      if (!busy) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    const [first, second] = state.tasks;
+    assert.equal(first.status, 'failed', JSON.stringify(state.tasks));
+    assert.match(String(first.error), /没有留下正文/);
+    assert.equal(second.status, 'skipped', JSON.stringify(state.tasks));
+    assert.match(String(second.error), /没有产出正文/);
+    const bubble = state.messages.find((message) => message.taskId === first.id);
+    assert.ok(bubble, '第一棒应该有气泡');
+    assert.match(String(bubble.text), /这一棒没有留下正文/);
+  } finally {
+    fakeCtx.tools.call = original;
+  }
+
+  await callRoute('/group/delete', {
+    method: 'POST',
+    url: '/_dsh-bot-group-chat/group/delete',
+    body: { groupId },
+  });
+  await rm(botHome, { recursive: true, force: true }).catch(() => {});
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? '，有失败' : ''}`);
