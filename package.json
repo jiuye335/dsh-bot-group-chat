@@ -1,8 +1,8 @@
 {
   "name": "dsh-bot-group-chat",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "type": "module",
-  "description": "把一个群拉进 DSH 侧边栏：多个 Bot 当群成员，一条消息交给主编编排、按顺序接力跑完，成品回流到群里；支持归档、群进度卡、Word 资料导入。",
+  "description": "@zifeng1023/dsh-bot 的群聊面板：把已有的 Bot 拉进一个群，主编一句话编排、整条流水线一口气跑完；支持改稿、停止、手动归档并在归档时提炼关键点（伏笔/设定/人物状态），群资料支持 Word 拖拽上传。",
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
